@@ -112,3 +112,21 @@ metrics use one held-out positive and the 99 fixed items in
 `data/processed/test_negatives.pkl`; these items are not rated by the user in
 any split. The fixed K and sample count are in each config. The test split is
 evaluated only after model selection on validation RMSE.
+
+For a paired multi-seed experiment, use a separate runner with one config per
+model and the same dataset/splits:
+
+```powershell
+python run_multiseed.py --config configs/ncf_amazon.yaml --config configs/deepconn_amazon.yaml
+```
+
+By default this runs seeds `42, 100, 2024`. Use `--seeds` to
+override them and `--negative-seed` to select the fixed ranking-negative
+sample. The same test rows and generated negative items are reused for both
+models and every training seed. The current NCF/DeepCoNN rating-regression
+training pipeline does not sample training negatives; sampled negatives are
+used for ranking evaluation only. Each run writes per-example rating
+predictions and per-candidate ranking scores under
+`results/multi_seed/<model>/seed_<seed>/`. The output directory also contains
+the fixed negatives, metrics for every seed, and `summary.csv` with the
+cross-seed mean and sample standard deviation for RMSE, MAE, HR@K, and NDCG@K.
