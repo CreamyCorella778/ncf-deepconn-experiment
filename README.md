@@ -84,6 +84,28 @@ in the selected config and optionally change `wandb.project`. Authenticate with
 Training loss and validation RMSE/MAE are logged each epoch; test RMSE, MAE,
 HR@10, and NDCG@10 are written to the run summary.
 
+To select and save ten random Amazon target items without loading a model:
+
+```powershell
+python predict_amazon_targets.py --sample-only --seed 42
+```
+
+The script saves the encoded item indices and original Amazon item IDs in
+`results/amazon_target_items.json`. To predict with a trained DeepCoNN
+checkpoint, run:
+
+```powershell
+python predict_amazon_targets.py --config configs/deepconn_amazon.yaml --checkpoint best_deepconn_amazon.pt
+```
+
+Predicted scores and the items' ranks among those ten targets for every indexed
+user are written to `results/amazon_target_predictions.csv`. The target file is
+reused on later runs so scores remain comparable; pass `--resample --seed 123`
+to choose a new set. `--output`, `--target-items`, and `--batch-users` can
+override the respective paths and inference batch size. Ranks are calculated
+separately for each user across the ten selected items, with ties broken by
+item index.
+
 Start a W&B Sweep by selecting both the model and dataset from the command
 line; no config file edits are needed:
 
