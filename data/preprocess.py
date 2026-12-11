@@ -1,4 +1,5 @@
 import argparse
+import html
 import pandas as pd
 import json
 from pathlib import Path
@@ -8,6 +9,11 @@ from datasets import load_dataset
 import gc
 import numpy as np
 import pickle
+import re
+from langdetect import DetectorFactory, LangDetectException, detect
+from sklearn.feature_extraction.text import ENGLISH_STOP_WORDS
+
+DetectorFactory.seed = 0
 
 ROOT = Path(__file__).resolve().parents[1]
 RAW = ROOT / "data" / "raw"
@@ -23,6 +29,10 @@ def load_amazon_reviews_hf(
     split: str = "full",
     max_records: Optional[int] = None,
     trust_remote_code: bool = True,
+    include_review_text: bool = True,
+    amazon_year: Optional[int] = None,
+    verified_only: bool = False,
+    require_review_text: bool = False,
 ) -> pd.DataFrame:
     """
     Tải Amazon Reviews 2023 từ Hugging Face bằng load_dataset.
@@ -33,6 +43,10 @@ def load_amazon_reviews_hf(
         split: "full" hoặc "train"/"test" nếu dùng subset đã chia sẵn
         max_records: giới hạn số dòng (hữu ích khi thử nghiệm)
         trust_remote_code: cần thiết cho một số subset của dataset này
+        include_review_text: có tải cột review text vào pandas hay không
+        amazon_year: chỉ giữ review có timestamp thuộc năm UTC đã chọn
+        verified_only: chỉ giữ review có verified_purchase là True
+        require_review_text: bỏ review thiếu nội dung hoặc rating trước khi tải
 
     Trả về DataFrame với các cột gốc từ dataset.
     """
@@ -46,7 +60,105 @@ def load_amazon_reviews_hf(
         trust_remote_code=trust_remote_code,
     )
 
-    # Nếu cần giới hạn số dòng (tránh tràn RAM khi thử nghiệm)
+    if "parent_asin" in dataset.column_names:
+        item_column = "parent_asin"
+    elif "asin" in dataset.column_names:
+        item_column = "asin"
+    else:
+        raise KeyError("Không tìm thấy cột 'parent_asin' hoặc 'asin' trong dataset.")
+
+    text_column = next(
+        (column for column in ("text", "reviewText") if column in dataset.column_names),
+        None,
+    )
+    if require_review_text and text_column is None:
+        raise KeyError("Không tìm thấy cột review text 'text' hoặc 'reviewText'.")
+    if verified_only and "verified_purchase" not in dataset.column_names:
+        raise KeyError("Không tìm thấy cột 'verified_purchase' trong dataset.")
+
+    filter_columns = ["rating"]
+    if amazon_year is not None:
+        filter_columns.append("timestamp")
+    if verified_only:
+        filter_columns.append("verified_purchase")
+    if require_review_text:
+        filter_columns.append(text_column)
+    missing_columns = [
+        column for column in filter_columns if column not in dataset.column_names
+    ]
+    if missing_columns:
+        raise KeyError(f"Thiếu các cột Amazon cần thiết: {', '.join(missing_columns)}")
+
+    if amazon_year is not None or verified_only or require_review_text:
+        selected_columns = ["user_id", item_column, "rating", "timestamp"]
+        if include_review_text or require_review_text:
+            selected_columns.append(text_column)
+        selected_columns.extend(filter_columns)
+        selected_columns = list(dict.fromkeys(selected_columns))
+        dataset = dataset.select_columns(selected_columns)
+
+        year_start = (
+            pd.Timestamp(year=amazon_year, month=1, day=1, tz="UTC").value // 1_000_000
+            if amazon_year is not None
+            else None
+        )
+        year_end = (
+            pd.Timestamp(year=amazon_year + 1, month=1, day=1, tz="UTC").value
+            // 1_000_000
+            if amazon_year is not None
+            else None
+        )
+
+        def keep_review(row):
+            rating = row.get("rating")
+            if pd.isna(rating) or not str(rating).strip():
+                return False
+
+            if verified_only:
+                verified = row.get("verified_purchase")
+                if isinstance(verified, str):
+                    verified = verified.strip().lower() in {"true", "1", "yes"}
+                elif pd.isna(verified) or not bool(verified):
+                    return False
+                if not verified:
+                    return False
+
+            if amazon_year is not None:
+                timestamp = row.get("timestamp")
+                if pd.isna(timestamp):
+                    return False
+                try:
+                    timestamp = int(timestamp)
+                except (TypeError, ValueError, OverflowError):
+                    return False
+                if timestamp < year_start or timestamp >= year_end:
+                    return False
+
+            if require_review_text:
+                text = row.get(text_column)
+                if pd.isna(text) or not str(text).strip():
+                    return False
+
+            return True
+
+        dataset = dataset.filter(keep_review)
+        print(
+            f"[Amazon] Sau lọc năm={amazon_year or 'tất cả'}, "
+            f"verified_only={verified_only}, có nội dung={require_review_text}: "
+            f"{len(dataset):,} bản ghi."
+        )
+
+        # Không chuyển cột kiểm tra mua hàng nếu review text không được yêu cầu.
+        output_columns = ["user_id", item_column, "rating", "timestamp"]
+        if include_review_text and text_column is not None:
+            output_columns.append(text_column)
+        if output_columns != selected_columns:
+            dataset = dataset.select_columns(output_columns)
+    elif not include_review_text:
+        selected_columns = ["user_id", item_column, "rating", "timestamp"]
+        dataset = dataset.select_columns(selected_columns)
+
+    # Giới hạn sau khi lọc để max_records có thể lấy được dữ liệu năm cần chọn.
     if max_records is not None:
         dataset = dataset.select(range(min(max_records, len(dataset))))
 
@@ -148,6 +260,45 @@ def clean_and_deduplicate(df: pd.DataFrame) -> pd.DataFrame:
         drop=True
     )
     return df
+
+
+_AMAZON_URL_RE = re.compile(r"https?://\S+|www\.\S+", re.IGNORECASE)
+_AMAZON_HTML_RE = re.compile(r"<[^>]*>")
+_AMAZON_NON_ALNUM_RE = re.compile(r"[^a-z0-9\s]")
+
+
+def clean_amazon_review_text(value: str) -> str:
+    """Strip markup, reject non-English reviews, then remove English stopwords."""
+    text = html.unescape(str(value))
+    text = _AMAZON_HTML_RE.sub(" ", text)
+    text = _AMAZON_URL_RE.sub(" ", text)
+    text = re.sub(r"\s+", " ", text).strip()
+    if not text:
+        return ""
+
+    try:
+        if detect(text) != "en":
+            return ""
+    except LangDetectException:
+        return ""
+
+    tokens = _AMAZON_NON_ALNUM_RE.sub(" ", text.lower()).split()
+    return " ".join(token for token in tokens if token not in ENGLISH_STOP_WORDS)
+
+
+def clean_amazon_reviews(df: pd.DataFrame) -> pd.DataFrame:
+    """Remove incomplete Amazon reviews and apply English text preprocessing."""
+    original_count = len(df)
+    df = df.dropna(subset=["rating", "review_text"]).copy()
+    valid_ratings = df["rating"].astype(str).str.strip().ne("")
+    valid_text = df["review_text"].astype(str).str.strip().ne("")
+    df = df[valid_ratings & valid_text].copy()
+    print(f"  - Amazon sau bỏ rating/text thiếu: {len(df):,} / {original_count:,}")
+
+    df["review_text"] = df["review_text"].map(clean_amazon_review_text)
+    df = df[df["review_text"].str.strip().ne("")].copy()
+    print(f"  - Amazon sau lọc tiếng Anh/làm sạch text: {len(df):,}")
+    return df.reset_index(drop=True)
 
 
 def build_review_docs(
@@ -374,8 +525,14 @@ def load_review_pickle(path: str) -> dict:
 
 
 def load_yelp_reviews(
-    review_json_path: str, max_records: Optional[int] = None
+    review_json_path: str,
+    max_records: Optional[int] = None,
+    start_year: int = 2019,
+    end_year: int = 2022,
 ) -> pd.DataFrame:
+    if start_year > end_year:
+        raise ValueError("start_year must be less than or equal to end_year.")
+
     path = Path(review_json_path)
     if not path.exists():
         raise FileNotFoundError(f"Không tìm thấy file Yelp: {review_json_path}")
@@ -394,7 +551,13 @@ def load_yelp_reviews(
                 continue
 
             date_str = obj.get("date")
-            ts = int(pd.Timestamp(date_str).timestamp()) if date_str else None
+            review_date = pd.Timestamp(date_str) if date_str else None
+            if (
+                review_date is None
+                or not start_year <= review_date.year <= end_year
+            ):
+                continue
+            ts = int(review_date.timestamp())
 
             records.append(
                 {
@@ -407,7 +570,9 @@ def load_yelp_reviews(
             )
 
     df = pd.DataFrame(records)
-    print(f"[Yelp] Đọc {len(df):,} bản ghi từ {path}")
+    print(
+        f"[Yelp] Đọc {len(df):,} bản ghi năm {start_year}-{end_year} từ {path}"
+    )
     return df
 
 
@@ -591,24 +756,39 @@ def main():
     )
     parser.add_argument("--dataset", choices=("amazon", "yelp"), required=True)
     parser.add_argument("--max-records", type=int)
-    parser.add_argument("--amazon-category", default="Movies_and_TV")
+    parser.add_argument("--amazon-category", default="Books")
     parser.add_argument(
         "--yelp-file", type=Path, default=RAW / "yelp_academic_dataset_review.json"
     )
+    parser.add_argument("--yelp-start-year", type=int, default=2019)
+    parser.add_argument("--yelp-end-year", type=int, default=2022)
     args = parser.parse_args()
 
     if args.max_records is not None and args.max_records < 1:
         parser.error("--max-records must be a positive integer")
+    if args.yelp_start_year > args.yelp_end_year:
+        parser.error("--yelp-start-year must be less than or equal to --yelp-end-year")
 
     if args.dataset == "amazon":
         raw_df = load_amazon_reviews_hf(
-            category=args.amazon_category, max_records=args.max_records
+            category=args.amazon_category,
+            max_records=args.max_records,
+            amazon_year=2022,
+            verified_only=True,
+            require_review_text=True,
         )
-        clean_df = clean_and_deduplicate(normalize_amazon_schema(raw_df))
+        clean_df = clean_and_deduplicate(
+            clean_amazon_reviews(normalize_amazon_schema(raw_df))
+        )
         process_dataset("amazon", clean_df, k=3, out_dir=PROCESSED / "amazon")
         return
 
-    raw_df = load_yelp_reviews(str(args.yelp_file), max_records=args.max_records)
+    raw_df = load_yelp_reviews(
+        str(args.yelp_file),
+        max_records=args.max_records,
+        start_year=args.yelp_start_year,
+        end_year=args.yelp_end_year,
+    )
     clean_df = clean_and_deduplicate(raw_df)
     process_dataset("yelp", clean_df, k=5, out_dir=PROCESSED / "yelp")
 

@@ -17,13 +17,22 @@ file at `data/raw/yelp_academic_dataset_review.json`, or let the Amazon
 preprocessor download its source dataset.
 
 ```powershell
-python data/preprocess.py --dataset yelp
-python data/preprocess.py --dataset amazon --amazon-category Movies_and_TV
+python data/preprocess.py --dataset yelp --yelp-start-year 2019 --yelp-end-year 2022
+python data/preprocess.py --dataset amazon --amazon-category Books
 ```
 
 Use `--max-records N` for a smaller preprocessing smoke test. Outputs are
 written under `data/processed/yelp` or `data/processed/amazon`, including the
 rating splits and review documents required by DeepCoNN.
+Yelp preprocessing defaults to reviews dated from 2019 through 2022; use
+`--yelp-start-year` and `--yelp-end-year` to select another inclusive range.
+`--max-records` still limits the number of input lines read before date filtering.
+Amazon preprocessing defaults to the Books category, loads the Amazon Reviews
+2023 source, and keeps only verified reviews from 2022. It drops reviews without
+text or ratings, removes
+non-English reviews, URLs, HTML, and English stopwords, then drops reviews
+whose text is empty after cleaning. The existing k-core filtering,
+leave-one-out splits, and Parquet/Pickle output formats remain unchanged.
 
 Before training and evaluating, precompute fixed test negatives from all three
 interaction splits:
@@ -51,6 +60,19 @@ Use `--dataset amazon` or `--dataset yelp` to report one dataset. Word counts
 are calculated from the cleaned, length-limited training review documents in
 `user_reviews.pkl`; words per review is divided by the number of training
 reviews. The other interaction statistics use all three rating splits.
+
+To report yearly users, items, and interactions for Amazon Books after
+iteratively retaining only users and items with at least five interactions:
+
+```powershell
+python data/amazon_yearly_statistics.py
+```
+
+The script loads the Amazon Reviews 2023 `raw_review_Books` data, removes
+duplicate user-item reviews using the latest timestamp, and applies 5-core
+filtering before counting entities and interactions by UTC review year. Use
+`--output results/amazon_books_yearly.csv` to save the table as CSV, or
+`--min-interactions N` to change the k-core threshold.
 
 ## Train and evaluate
 
