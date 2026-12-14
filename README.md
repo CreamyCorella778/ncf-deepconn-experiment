@@ -31,8 +31,9 @@ Amazon preprocessing defaults to the Books category, loads the Amazon Reviews
 2023 source, and keeps only verified reviews from 2022. It drops reviews without
 text or ratings, removes
 non-English reviews, URLs, HTML, and English stopwords, then drops reviews
-whose text is empty after cleaning. The existing k-core filtering,
-leave-one-out splits, and Parquet/Pickle output formats remain unchanged.
+whose text is empty after cleaning. Both datasets use iterative 5-core
+filtering and a reproducible random 8:1:1 train/validation/test split (seed 42).
+The rating and review-document output formats remain unchanged.
 
 Before training and evaluating, precompute fixed test negatives from all three
 interaction splits:
@@ -131,7 +132,7 @@ item index.
 Start a W&B Sweep by selecting both the model and dataset from the command
 line; no config file edits are needed:
 
-```powershell
+```cmd
 python run_sweep.py --model deepconn --dataset yelp --count 30
 ```
 
@@ -146,7 +147,7 @@ negative pickle is only needed for final test evaluation.
 To resume an existing sweep, pass its ID. If using a short sweep ID, also pass
 the project (and entity, if applicable):
 
-```powershell
+```cmd
 python run_sweep.py --model deepconn --dataset yelp --sweep_id abc123 --project ncf-deepconn-experiment
 ```
 

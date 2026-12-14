@@ -15,6 +15,16 @@ SWEEP_CONFIGS = {
 }
 
 
+def _model_config_path(model, dataset):
+    config_path = ROOT / "configs" / f"{model}_{dataset}.yaml"
+    if not config_path.is_file():
+        raise FileNotFoundError(
+            f"Config file for model '{model}' and dataset '{dataset}' "
+            f"was not found: {config_path}"
+        )
+    return config_path
+
+
 def main():
     parser = argparse.ArgumentParser(
         description="Start a W&B hyperparameter sweep for a model and dataset."
@@ -31,6 +41,7 @@ def main():
     args = parser.parse_args()
     if args.count < 1:
         parser.error("--count must be a positive integer")
+    config_path = _model_config_path(args.model, args.dataset)
 
     import wandb
 
@@ -56,8 +67,9 @@ def main():
     wandb.agent(
         sweep_id,
         function=lambda: run_one(
-            str(ROOT / "configs" / f"{args.model}.yaml"),
+            str(config_path),
             sweep=True,
+            dataset=args.dataset,
         ),
         project=project,
         entity=args.entity,

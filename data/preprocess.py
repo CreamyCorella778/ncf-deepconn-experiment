@@ -552,10 +552,7 @@ def load_yelp_reviews(
 
             date_str = obj.get("date")
             review_date = pd.Timestamp(date_str) if date_str else None
-            if (
-                review_date is None
-                or not start_year <= review_date.year <= end_year
-            ):
+            if review_date is None or not start_year <= review_date.year <= end_year:
                 continue
             ts = int(review_date.timestamp())
 
@@ -570,9 +567,7 @@ def load_yelp_reviews(
             )
 
     df = pd.DataFrame(records)
-    print(
-        f"[Yelp] Đọc {len(df):,} bản ghi năm {start_year}-{end_year} từ {path}"
-    )
+    print(f"[Yelp] Đọc {len(df):,} bản ghi năm {start_year}-{end_year} từ {path}")
     return df
 
 
@@ -639,41 +634,24 @@ def clean_text(s: str) -> str:
 
 
 # ============================================================
-# BƯỚC 5: CHIA TẬP THEO TIMESTAMP (LEAVE-ONE-OUT)
+# BƯỚC 5: CHIA NGẪU NHIÊN 8:1:1
 # ============================================================
-def split_leave_one_out(df: pd.DataFrame):
+def split_random_8_1_1(df: pd.DataFrame, seed: int = 42):
     """
-    Leave-One-Out theo timestamp, tối ưu bộ nhớ:
-      - Chỉ giữ các cột cần thiết.
-      - Dùng argsort + slicing thay boolean mask.
+    Random split interactions thành train/validation/test theo tỷ lệ 8:1:1.
+
+    Seed cố định mặc định để kết quả có thể tái lập.
     """
-    # Chỉ giữ cột cần thiết — QUAN TRỌNG: loại review_text khỏi split
     df = df[["user_idx", "item_idx", "rating", "timestamp"]].copy()
+    permutation = np.random.default_rng(seed).permutation(len(df))
+    train_end = int(len(df) * 0.8)
+    val_end = train_end + int(len(df) * 0.1)
 
-    # Sắp xếp theo (user, timestamp)
-    df = df.sort_values(["user_idx", "timestamp"], kind="mergesort").reset_index(
-        drop=True
-    )
+    train_df = df.iloc[permutation[:train_end]].copy()
+    val_df = df.iloc[permutation[train_end:val_end]].copy()
+    test_df = df.iloc[permutation[val_end:]].copy()
 
-    # Tính rank từ cuối cho mỗi user bằng numpy (nhanh + ít RAM hơn groupby.cumcount)
-    user_arr = df["user_idx"].values
-    n = len(user_arr)
-    # Đếm ngược: vị trí cuối cùng của mỗi user có rank=0, trước đó rank=1, ...
-    # Tính bằng cách đếm số lần xuất hiện của user trong phần còn lại
-    # Cách đơn giản: dùng pandas nhưng trên mảng nhỏ
-    counts = pd.Series(user_arr).groupby(user_arr).cumcount(ascending=False).values
-
-    # Lấy index bằng numpy
-    test_idx = np.where(counts == 0)[0]
-    val_idx = np.where(counts == 1)[0]
-    train_idx = np.where(counts >= 2)[0]
-
-    # Tạo DataFrame con bằng .iloc (chỉ copy phần cần)
-    train_df = df.iloc[train_idx].copy()
-    val_df = df.iloc[val_idx].copy()
-    test_df = df.iloc[test_idx].copy()
-
-    del df, counts, user_arr
+    del df, permutation
     gc.collect()
     return train_df, val_df, test_df
 
@@ -705,7 +683,7 @@ def process_dataset(
     gc.collect()
 
     # Split trên bản không có review_text để tiết kiệm RAM
-    train_idx_df, val_df, test_df = split_leave_one_out(df)
+    train_idx_df, val_df, test_df = split_random_8_1_1(df)
     print(
         f"Split: train={len(train_idx_df):,} | val={len(val_df):,} | test={len(test_df):,}"
     )
