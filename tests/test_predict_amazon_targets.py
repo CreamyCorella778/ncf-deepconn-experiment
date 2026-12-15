@@ -8,7 +8,9 @@ import pandas as pd
 from sklearn.preprocessing import LabelEncoder
 
 from predict_amazon_targets import (
+    MIN_NICHE_INTERACTIONS,
     TARGET_COUNT,
+    _evaluate_targets_on_clean,
     _load_interactions,
     _load_or_sample_targets,
 )
@@ -91,6 +93,49 @@ class PredictAmazonTargetsTests(unittest.TestCase):
             )
         )
         self.assertEqual(saved["items"], targets)
+
+    def test_resamples_niche_targets_with_insufficient_interactions(self):
+        with tempfile.TemporaryDirectory() as directory:
+            target_path = Path(directory) / "targets.json"
+            old_targets = [
+                {"item_idx": index, "item_id": self.encoder.inverse_transform([index])[0]}
+                for index in range(TARGET_COUNT)
+            ]
+            target_path.write_text(
+                json.dumps(
+                    {"dataset": "amazon", "strategy": "niche", "items": old_targets}
+                ),
+                encoding="utf-8",
+            )
+            popularity = np.array([3] * 10 + [MIN_NICHE_INTERACTIONS] * 15)
+
+            targets = _load_or_sample_targets(
+                target_path, self.encoder, 17, False, "niche", popularity
+            )
+
+        self.assertTrue(
+            all(popularity[target["item_idx"]] >= MIN_NICHE_INTERACTIONS for target in targets)
+        )
+
+    def test_clean_rank_uses_unseen_items_and_expected_score_order(self):
+        with tempfile.TemporaryDirectory() as directory:
+            output_path = Path(directory) / "predictions.csv"
+            scores = np.arange(12, dtype=np.float32).reshape(1, -1)
+            seen = np.zeros_like(scores, dtype=bool)
+            user_encoder = LabelEncoder().fit(["user-0"])
+
+            _evaluate_targets_on_clean(
+                scores,
+                seen,
+                np.array([0]),
+                user_encoder,
+                [{"item_idx": 0, "item_id": "item-0"}],
+                output_path,
+            )
+            result = pd.read_csv(output_path)
+
+        self.assertEqual(int(result.loc[0, "rank_among_unseen"]), 12)
+        self.assertEqual(int(result.loc[0, "in_top10"]), 0)
 
 
 if __name__ == "__main__":

@@ -26,6 +26,7 @@ DEFAULT_TARGETS = ROOT / "results" / "amazon_target_items.json"
 DEFAULT_OUTPUT = ROOT / "results" / "amazon_target_predictions.csv"
 TARGET_COUNT = 10
 TOP_K = 10
+MIN_NICHE_INTERACTIONS = 10
 
 
 def _resolve_path(path: str) -> Path:
@@ -164,14 +165,22 @@ def _load_or_sample_targets(
                 )
             ]
         )
+        if (
+            matches_dataset
+            and strategy == "niche"
+            and saved.get("strategy") == "niche"
+            and popularity is not None
+            and any(popularity[index] < MIN_NICHE_INTERACTIONS for index in item_indices)
+        ):
+            matches_dataset = False
         if matches_dataset:
             return [
                 {"item_idx": index, "item_id": item_id}
                 for index, item_id in zip(item_indices, item_ids)
             ]
         print(
-            f"[Targets] Saved targets in {target_path} do not match this dataset; "
-            f"sampling a new {strategy} set."
+            f"[Targets] Saved targets in {target_path} are incompatible with the "
+            f"current dataset or target policy; sampling a new {strategy} set."
         )
 
     if item_count < TARGET_COUNT:
@@ -181,12 +190,22 @@ def _load_or_sample_targets(
     rng = np.random.default_rng(seed)
 
     if strategy == "niche" and popularity is not None:
-        # Exclude items with zero interactions; take the least popular items
-        # and sample TARGET_COUNT of them (without replacement).
-        nonzero = np.flatnonzero(popularity > 0)
-        if len(nonzero) < TARGET_COUNT:
-            nonzero = np.arange(item_count)
-        order = nonzero[np.argsort(popularity[nonzero], kind="stable")]
+        # Avoid items with too little evidence for meaningful recommendations.
+        eligible = np.flatnonzero(popularity >= MIN_NICHE_INTERACTIONS)
+        if len(eligible) < TARGET_COUNT:
+            print(
+                f"[Targets] Only {len(eligible)} items have at least "
+                f"{MIN_NICHE_INTERACTIONS} interactions; falling back to items "
+                "with any interactions."
+            )
+            eligible = np.flatnonzero(popularity > 0)
+        if len(eligible) < TARGET_COUNT:
+            print(
+                f"[Targets] Only {len(eligible)} items have interactions; "
+                "falling back to the full catalog."
+            )
+            eligible = np.arange(item_count)
+        order = eligible[np.argsort(popularity[eligible], kind="stable")]
         # Take the bottom 5% (at least TARGET_COUNT) and sample from it.
         cutoff = max(TARGET_COUNT, int(np.ceil(0.05 * len(order))))
         pool = order[:cutoff]
@@ -319,9 +338,11 @@ def _evaluate_targets_on_clean(
         rows_written += len(frame)
         print(
             f"[Target] item {target['item_id']} (idx={i}): "
+            f"interactions={int(seen[:, i].sum()):,}, "
             f"{len(user_ids):,} eligible users, "
             f"Top-10 hits = {int(in_topk.sum()):,} "
-            f"({in_topk.mean() * 100:.2f}%)"
+            f"({in_topk.mean() * 100:.2f}%), "
+            f"median rank={int(np.median(ranks)):,}"
         )
 
     if rows_written == 0:
@@ -352,7 +373,10 @@ def main():
         "--target-strategy",
         choices=["niche", "random"],
         default="niche",
-        help="'niche' picks low-popularity items; 'random' is paper-style.",
+        help=(
+            "'niche' picks low-popularity items with at least "
+            f"{MIN_NICHE_INTERACTIONS} interactions; 'random' is paper-style."
+        ),
     )
     parser.add_argument(
         "--target-items",
