@@ -12,9 +12,9 @@ data:
   test_file: test_ratings.parquet
 
 model_params:
-  gmf_dim: 32
+  gmf_dim: 64
   mlp_dims: [64, 32, 16]
-  dropout: 0.1
+  dropout: 0.2
 
 evaluation:
   k: 10
@@ -24,9 +24,9 @@ evaluation:
 
 training:
   epochs: 15
-  batch_size: 256
-  lr: 0.00014827
-  weight_decay: 0.0000067522
+  batch_size: 128
+  lr: 0.001562697004784917
+  weight_decay: 0.00004853386089016932
   patience: 3
   num_workers: 0
   checkpoint: best_ncf_yelp.pt

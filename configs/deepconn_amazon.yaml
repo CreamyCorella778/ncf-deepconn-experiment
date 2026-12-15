@@ -32,9 +32,9 @@ evaluation:
 
 training:
   epochs: 15
-  batch_size: 128
-  lr: 0.0011352
-  weight_decay: 1.2901e-7
+  batch_size: 32
+  lr: 0.0023567954694967987
+  weight_decay: 0.0003508607407886618
   patience: 3
   num_workers: 0
   checkpoint: best_deepconn_amazon.pt
