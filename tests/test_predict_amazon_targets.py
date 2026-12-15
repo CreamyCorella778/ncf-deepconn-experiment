@@ -57,6 +57,41 @@ class PredictAmazonTargetsTests(unittest.TestCase):
         np.testing.assert_array_equal(users, [0, 1, 2, 6, 7])
         np.testing.assert_array_equal(items, [3, 4, 5, 8, 9])
 
+    def test_resamples_saved_targets_that_do_not_match_current_dataset(self):
+        with tempfile.TemporaryDirectory() as directory:
+            target_path = Path(directory) / "targets.json"
+            target_path.write_text(
+                json.dumps(
+                    {
+                        "dataset": "amazon",
+                        "items": [
+                            {"item_idx": 100 + index, "item_id": f"old-{index}"}
+                            for index in range(TARGET_COUNT)
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            targets = _load_or_sample_targets(
+                target_path, self.encoder, 17, False, "random", None
+            )
+            reused = _load_or_sample_targets(
+                target_path, self.encoder, 999, False, "random", None
+            )
+            saved = json.loads(target_path.read_text(encoding="utf-8"))
+
+        self.assertEqual(len(targets), TARGET_COUNT)
+        self.assertEqual(targets, reused)
+        self.assertTrue(
+            all(
+                target["item_id"]
+                == self.encoder.inverse_transform([target["item_idx"]])[0]
+                for target in targets
+            )
+        )
+        self.assertEqual(saved["items"], targets)
+
 
 if __name__ == "__main__":
     unittest.main()

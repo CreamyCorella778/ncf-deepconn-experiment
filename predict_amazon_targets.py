@@ -153,7 +153,7 @@ def _load_or_sample_targets(
             item_ids = [str(item["item_id"]) for item in items]
         except (KeyError, TypeError, ValueError) as error:
             raise ValueError(f"Invalid target items in {target_path}") from error
-        if (
+        matches_dataset = not (
             len(set(item_indices)) != TARGET_COUNT
             or any(index < 0 or index >= item_count for index in item_indices)
             or item_ids
@@ -163,14 +163,16 @@ def _load_or_sample_targets(
                     np.asarray(item_indices, dtype=np.int64)
                 )
             ]
-        ):
-            raise ValueError(
-                f"Target item IDs in {target_path} do not match this Amazon dataset."
-            )
-        return [
-            {"item_idx": index, "item_id": item_id}
-            for index, item_id in zip(item_indices, item_ids)
-        ]
+        )
+        if matches_dataset:
+            return [
+                {"item_idx": index, "item_id": item_id}
+                for index, item_id in zip(item_indices, item_ids)
+            ]
+        print(
+            f"[Targets] Saved targets in {target_path} do not match this dataset; "
+            f"sampling a new {strategy} set."
+        )
 
     if item_count < TARGET_COUNT:
         raise ValueError(
