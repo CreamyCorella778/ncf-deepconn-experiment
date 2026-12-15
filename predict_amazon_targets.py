@@ -1,4 +1,13 @@
-"""Predict and rank ten sampled Amazon items for every indexed user."""
+"""Predict and rank target Amazon items for every indexed user on CLEAN data.
+
+For each target item i:
+  - iterate over all users u that have NOT interacted with i;
+  - score all items that u has NOT interacted with (clean protocol);
+  - record r_hat_{u,i} and whether i falls into u's Top-10.
+
+Target items can be sampled randomly (paper-style) or chosen as "niche"
+(low-popularity) items to make ranking gains more visible.
+"""
 
 import argparse
 import json
@@ -12,11 +21,11 @@ import torch
 from run_compare import build_deepconn
 from src.utils import get_device, load_config, resolve_data_dir
 
-
 ROOT = Path(__file__).resolve().parent
 DEFAULT_TARGETS = ROOT / "results" / "amazon_target_items.json"
 DEFAULT_OUTPUT = ROOT / "results" / "amazon_target_predictions.csv"
 TARGET_COUNT = 10
+TOP_K = 10
 
 
 def _resolve_path(path: str) -> Path:
@@ -38,8 +47,67 @@ def _load_encoders(data_dir: Path) -> tuple:
         raise ValueError(f"Invalid Amazon ID encoders in {encoder_path}") from error
 
 
+def _load_interactions(data_dir: Path) -> tuple:
+    """Load (user_idx, item_idx) interactions used to build clean masks.
+
+    Looks for the same encoded arrays used by the model. Falls back to
+    reading a pairs file if present.
+    """
+    # Try the standard encoded files produced by the Amazon pipeline.
+    candidates = [
+        ("user_encoded.npy", "item_encoded.npy"),
+        ("users_encoded.npy", "items_encoded.npy"),
+    ]
+    for user_file, item_file in candidates:
+        up = data_dir / user_file
+        ip = data_dir / item_file
+        if up.is_file() and ip.is_file():
+            return (
+                np.load(up).astype(np.int64),
+                np.load(ip).astype(np.int64),
+            )
+    # Fallback: parquet/csv of pairs.
+    for pairs_file in (
+        "interactions.parquet",
+        "pairs.parquet",
+        "interactions.csv",
+        "pairs.csv",
+    ):
+        pp = data_dir / pairs_file
+        if pp.is_file():
+            df = pd.read_parquet(pp) if pp.suffix == ".parquet" else pd.read_csv(pp)
+            ucol = "user_idx" if "user_idx" in df.columns else df.columns[0]
+            icol = "item_idx" if "item_idx" in df.columns else df.columns[1]
+            return df[ucol].to_numpy(np.int64), df[icol].to_numpy(np.int64)
+    raise FileNotFoundError(
+        f"Could not find interaction arrays or pairs file in {data_dir}. "
+        "Need user/item encoded arrays or an interactions file to build clean masks."
+    )
+
+
+def _build_seen_map(
+    user_idx: np.ndarray, item_idx: np.ndarray, n_users: int, n_items: int
+) -> np.ndarray:
+    """Return boolean matrix [n_users, n_items] of observed interactions."""
+    seen = np.zeros((n_users, n_items), dtype=bool)
+    valid = (
+        (user_idx >= 0) & (user_idx < n_users) & (item_idx >= 0) & (item_idx < n_items)
+    )
+    seen[user_idx[valid], item_idx[valid]] = True
+    return seen
+
+
+def _item_popularity(seen: np.ndarray) -> np.ndarray:
+    return seen.sum(axis=0)
+
+
 def _load_or_sample_targets(
-    target_path: Path, item_encoder, seed: int, resample: bool
+    target_path: Path,
+    item_encoder,
+    seed: int,
+    resample: bool,
+    strategy: str,
+    popularity: np.ndarray | None,
 ) -> list:
     item_count = len(item_encoder.classes_)
     if target_path.is_file() and not resample:
@@ -85,7 +153,21 @@ def _load_or_sample_targets(
             f"Amazon dataset has {item_count} items; at least {TARGET_COUNT} are required."
         )
     rng = np.random.default_rng(seed)
-    item_indices = rng.choice(item_count, size=TARGET_COUNT, replace=False)
+
+    if strategy == "niche" and popularity is not None:
+        # Exclude items with zero interactions; take the least popular items
+        # and sample TARGET_COUNT of them (without replacement).
+        nonzero = np.flatnonzero(popularity > 0)
+        if len(nonzero) < TARGET_COUNT:
+            nonzero = np.arange(item_count)
+        order = nonzero[np.argsort(popularity[nonzero], kind="stable")]
+        # Take the bottom 5% (at least TARGET_COUNT) and sample from it.
+        cutoff = max(TARGET_COUNT, int(np.ceil(0.05 * len(order))))
+        pool = order[:cutoff]
+        item_indices = rng.choice(pool, size=TARGET_COUNT, replace=False)
+    else:
+        item_indices = rng.choice(item_count, size=TARGET_COUNT, replace=False)
+
     item_ids = item_encoder.inverse_transform(item_indices)
     items = [
         {"item_idx": int(index), "item_id": str(item_id)}
@@ -94,87 +176,112 @@ def _load_or_sample_targets(
     target_path.parent.mkdir(parents=True, exist_ok=True)
     with target_path.open("w", encoding="utf-8", newline="\n") as file:
         json.dump(
-            {"dataset": "amazon", "seed": seed, "items": items},
+            {
+                "dataset": "amazon",
+                "seed": seed,
+                "strategy": strategy,
+                "items": items,
+            },
             file,
             ensure_ascii=False,
             indent=2,
         )
         file.write("\n")
-    print(f"[Targets] Saved {TARGET_COUNT} item IDs to {target_path}")
+    print(f"[Targets] Saved {TARGET_COUNT} item IDs ({strategy}) to {target_path}")
     return items
 
 
-def _rank_target_scores(scores: np.ndarray, item_indices: np.ndarray) -> np.ndarray:
-    """Rank target items per user; ties break by ascending encoded item ID."""
-    if scores.ndim != 2 or scores.shape[1] != len(item_indices):
-        raise ValueError("Scores must have one column for each target item.")
-    ranks = np.empty(scores.shape, dtype=np.int64)
-    for row_index, row in enumerate(scores):
-        order = np.lexsort((item_indices, -row))
-        ranks[row_index, order] = np.arange(1, len(item_indices) + 1)
-    return ranks
-
-
 @torch.no_grad()
-def _write_predictions(
-    model,
-    user_encoded: np.ndarray,
-    item_encoded: np.ndarray,
-    user_encoder,
-    targets: list,
-    device: torch.device,
-    batch_users: int,
-    output_path: Path,
-) -> int:
+def _score_matrix(model, user_encoded, item_encoded, device, batch_users):
+    """Score every (user, item) pair in batches. Returns float32 [n_users, n_items]."""
+    n_users = len(user_encoded)
+    n_items = len(item_encoded)
     if batch_users < 1:
         raise ValueError("batch_users must be at least 1.")
+    scores = np.empty((n_users, n_items), dtype=np.float32)
 
-    user_indices = np.arange(len(user_encoded), dtype=np.int64)
-    item_indices = np.asarray([target["item_idx"] for target in targets], dtype=np.int64)
-    if np.any(item_indices < 0) or np.any(item_indices >= len(item_encoded)):
-        raise ValueError("A target item ID is outside the model's item range.")
+    # NOTE: user_encoded/item_encoded are assumed to align with user/item idx.
+    for start in range(0, n_users, batch_users):
+        batch = np.arange(start, min(start + batch_users, n_users), dtype=np.int64)
+        user_tensor = torch.as_tensor(batch, dtype=torch.long, device=device)
+        item_tensor = torch.arange(n_items, dtype=torch.long, device=device)
+        item_tensor = item_tensor.unsqueeze(0).expand(len(batch), -1)
+
+        user_reviews = torch.as_tensor(
+            user_encoded[batch].astype(np.int64), dtype=torch.long, device=device
+        )
+        # Broadcast item reviews to batch: [B, I, L]
+        item_reviews = torch.as_tensor(
+            item_encoded.astype(np.int64), dtype=torch.long, device=device
+        )
+        item_reviews = item_reviews.unsqueeze(0).expand(len(batch), -1, -1)
+
+        batch_scores = (
+            model.score_candidates(user_tensor, item_tensor, user_reviews, item_reviews)
+            .cpu()
+            .numpy()
+        )
+        scores[batch] = batch_scores
+    return scores
+
+
+def _evaluate_targets_on_clean(
+    scores: np.ndarray,
+    seen: np.ndarray,
+    item_indices: np.ndarray,
+    user_encoder,
+    targets: list,
+    output_path: Path,
+) -> int:
+    """For each target i, iterate users who haven't interacted with i.
+
+    Mask already-seen items (clean protocol), compute rank of i among
+    unseen items, and record r_hat_{u,i} plus Top-K membership.
+    """
+    n_users, n_items = scores.shape
     output_path.parent.mkdir(parents=True, exist_ok=True)
     rows_written = 0
 
-    model.eval()
-    for start in range(0, len(user_indices), batch_users):
-        batch_ids = user_indices[start : start + batch_users]
-        candidate_indices = np.broadcast_to(
-            item_indices, (len(batch_ids), len(item_indices))
-        )
-        user_tensor = torch.as_tensor(batch_ids, dtype=torch.long, device=device)
-        item_tensor = torch.as_tensor(
-            candidate_indices, dtype=torch.long, device=device
-        )
-        user_reviews = torch.as_tensor(
-            user_encoded[batch_ids].astype(np.int64),
-            dtype=torch.long,
-            device=device,
-        )
-        item_reviews = torch.as_tensor(
-            item_encoded[item_indices].astype(np.int64),
-            dtype=torch.long,
-            device=device,
-        )
-        item_reviews = item_reviews.unsqueeze(0).expand(
-            len(batch_ids), -1, -1
-        )
-        scores = model.score_candidates(
-            user_tensor, item_tensor, user_reviews, item_reviews
-        ).cpu().numpy()
-        ranks = _rank_target_scores(scores, item_indices)
-        original_user_ids = user_encoder.inverse_transform(batch_ids)
+    # Precompute rank-of-target-in-clean-list via per-user argsort, but we
+    # only need ranks for the specific targets. Vectorized approach:
+    # mask seen -> -inf; then rank of each target = count of unseen items
+    # with score > target's score (+1), with tie-breaking by item idx.
+    masked = scores.astype(np.float64)
+    masked[seen] = -np.inf
 
+    # For tie-breaking by ascending item_idx: use lexsort per user via
+    # stable trick: sort key = (-score, idx). Instead of full sort, compute
+    # rank of target with O(I) per user per target — acceptable for 10 targets.
+    for target in targets:
+        i = target["item_idx"]
+        # Users who have NOT interacted with i
+        eligible = ~seen[:, i]
+        if not np.any(eligible):
+            continue
+        user_ids = np.flatnonzero(eligible)
+        target_scores = masked[user_ids, i]
+
+        ranks = np.empty(len(user_ids), dtype=np.int64)
+        for k, u in enumerate(user_ids):
+            row = masked[u]
+            s = row[i]
+            # Count items with score > s, or (score == s and idx < i)
+            # Exclude -inf entries (already seen). i itself is unseen here.
+            greater = np.sum(row > s)
+            ties_before = np.sum((row == s) & (np.arange(n_items) < i))
+            ranks[k] = int(greater + ties_before + 1)
+
+        original_user_ids = user_encoder.inverse_transform(user_ids)
+        in_topk = ranks <= TOP_K
         frame = pd.DataFrame(
             {
-                "user_idx": np.repeat(batch_ids, len(item_indices)),
-                "user_id": np.repeat(original_user_ids, len(item_indices)),
-                "item_idx": np.tile(item_indices, len(batch_ids)),
-                "item_id": np.tile(
-                    [target["item_id"] for target in targets], len(batch_ids)
-                ),
-                "predicted_score": scores.reshape(-1),
-                "rank_among_targets": ranks.reshape(-1),
+                "user_idx": user_ids,
+                "user_id": original_user_ids,
+                "item_idx": i,
+                "item_id": target["item_id"],
+                "predicted_score": target_scores,
+                "rank_among_unseen": ranks,
+                "in_top10": in_topk.astype(np.int8),
             }
         )
         frame.to_csv(
@@ -184,17 +291,23 @@ def _write_predictions(
             index=False,
         )
         rows_written += len(frame)
+        print(
+            f"[Target] item {target['item_id']} (idx={i}): "
+            f"{len(user_ids):,} eligible users, "
+            f"Top-10 hits = {int(in_topk.sum()):,} "
+            f"({in_topk.mean() * 100:.2f}%)"
+        )
 
     if rows_written == 0:
-        raise ValueError("Amazon dataset contains no users to score.")
+        raise ValueError("No eligible (user, target) pairs to score.")
     return rows_written
 
 
 def main():
     parser = argparse.ArgumentParser(
         description=(
-            "Score ten fixed Amazon target items for every indexed user and rank "
-            "the ten items separately for each user."
+            "Score 10 fixed Amazon target items for every user on CLEAN data "
+            "(unseen items only) and report whether each target lands in Top-10."
         )
     )
     parser.add_argument(
@@ -210,6 +323,12 @@ def main():
         "--seed", type=int, default=42, help="Seed used only when sampling targets."
     )
     parser.add_argument(
+        "--target-strategy",
+        choices=["niche", "random"],
+        default="niche",
+        help="'niche' picks low-popularity items; 'random' is paper-style.",
+    )
+    parser.add_argument(
         "--target-items",
         default=str(DEFAULT_TARGETS),
         help="JSON file storing the sampled Amazon item IDs.",
@@ -217,7 +336,7 @@ def main():
     parser.add_argument(
         "--output",
         default=str(DEFAULT_OUTPUT),
-        help="CSV file for every user/target score and per-user rank.",
+        help="CSV file with r_hat_{u,i}, rank, and Top-10 flag.",
     )
     parser.add_argument(
         "--batch-users",
@@ -242,16 +361,27 @@ def main():
     data_dir = resolve_data_dir(cfg["data"], ROOT)
     cfg["data"]["dir"] = str(data_dir)
     user_encoder, item_encoder = _load_encoders(data_dir)
+
+    # Load interactions to build the clean mask + popularity for niche targets.
+    raw_users, raw_items = _load_interactions(data_dir)
+    n_users = len(user_encoder.classes_)
+    n_items = len(item_encoder.classes_)
+    seen = _build_seen_map(raw_users, raw_items, n_users, n_items)
+    popularity = _item_popularity(seen)
+
     targets = _load_or_sample_targets(
-        _resolve_path(args.target_items), item_encoder, args.seed, args.resample
+        _resolve_path(args.target_items),
+        item_encoder,
+        args.seed,
+        args.resample,
+        args.target_strategy,
+        popularity,
     )
     if args.sample_only:
         print(json.dumps(targets, ensure_ascii=False, indent=2))
         return
 
-    checkpoint_path = _resolve_path(
-        args.checkpoint or cfg["training"]["checkpoint"]
-    )
+    checkpoint_path = _resolve_path(args.checkpoint or cfg["training"]["checkpoint"])
     if not checkpoint_path.is_file():
         raise FileNotFoundError(
             f"DeepCoNN checkpoint not found: {checkpoint_path}. "
@@ -263,28 +393,38 @@ def main():
     model.load_state_dict(
         torch.load(checkpoint_path, map_location=device, weights_only=True)
     )
-    if len(ranking_data["user_encoded"]) != len(user_encoder.classes_):
+    if len(ranking_data["user_encoded"]) != n_users:
         raise ValueError("Amazon user encoder does not match the model's user IDs.")
-    output_path = _resolve_path(args.output)
+    if len(ranking_data["item_encoded"]) != n_items:
+        raise ValueError("Amazon item encoder does not match the model's item IDs.")
+
     batch_users = (
         args.batch_users
         if args.batch_users is not None
         else cfg.get("evaluation", {}).get("batch_users", 8)
     )
-    rows_written = _write_predictions(
-        model=model,
-        user_encoded=ranking_data["user_encoded"],
-        item_encoded=ranking_data["item_encoded"],
+
+    # Score every (user, item) pair once; then evaluate targets on clean masks.
+    model.eval()
+    all_scores = _score_matrix(
+        model,
+        ranking_data["user_encoded"],
+        ranking_data["item_encoded"],
+        device,
+        batch_users,
+    )
+
+    item_indices = np.asarray([t["item_idx"] for t in targets], dtype=np.int64)
+    output_path = _resolve_path(args.output)
+    rows_written = _evaluate_targets_on_clean(
+        scores=all_scores,
+        seen=seen,
+        item_indices=item_indices,
         user_encoder=user_encoder,
         targets=targets,
-        device=device,
-        batch_users=batch_users,
         output_path=output_path,
     )
-    print(
-        f"[Predictions] {len(ranking_data['user_encoded']):,} users x "
-        f"{len(targets)} items = {rows_written:,} rows -> {output_path}"
-    )
+    print(f"[Predictions] {rows_written:,} (user, target) rows -> {output_path}")
     print(f"[Targets] Reuse {args.target_items}; pass --resample to replace them.")
 
 
