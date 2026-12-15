@@ -4,12 +4,13 @@ import unittest
 from pathlib import Path
 
 import numpy as np
+import pandas as pd
 from sklearn.preprocessing import LabelEncoder
 
 from predict_amazon_targets import (
     TARGET_COUNT,
+    _load_interactions,
     _load_or_sample_targets,
-    _rank_target_scores,
 )
 
 
@@ -22,8 +23,12 @@ class PredictAmazonTargetsTests(unittest.TestCase):
     def test_samples_and_reuses_ten_original_item_ids(self):
         with tempfile.TemporaryDirectory() as directory:
             target_path = Path(directory) / "targets.json"
-            first = _load_or_sample_targets(target_path, self.encoder, 17, False)
-            reused = _load_or_sample_targets(target_path, self.encoder, 999, False)
+            first = _load_or_sample_targets(
+                target_path, self.encoder, 17, False, "random", None
+            )
+            reused = _load_or_sample_targets(
+                target_path, self.encoder, 999, False, "random", None
+            )
 
             self.assertEqual(len(first), TARGET_COUNT)
             self.assertEqual(len({target["item_idx"] for target in first}), TARGET_COUNT)
@@ -32,13 +37,25 @@ class PredictAmazonTargetsTests(unittest.TestCase):
             self.assertEqual(saved["items"], first)
             self.assertTrue(all(target["item_id"].startswith("asin-") for target in first))
 
-    def test_ranks_descending_scores_and_breaks_ties_by_item_index(self):
-        scores = np.array([[0.7, 0.9, 0.9, 0.2]])
-        item_indices = np.array([14, 8, 3, 5])
+    def test_loads_interactions_from_all_rating_splits(self):
+        with tempfile.TemporaryDirectory() as directory:
+            data_dir = Path(directory)
+            split_data = (
+                ("train.parquet", [0, 1], [3, 4]),
+                ("validation.parquet", [2], [5]),
+                ("test.parquet", [6, 7], [8, 9]),
+            )
+            for filename, users, items in split_data:
+                pd.DataFrame({"user_idx": users, "item_idx": items}).to_parquet(
+                    data_dir / filename, index=False
+                )
 
-        ranks = _rank_target_scores(scores, item_indices)
+            users, items = _load_interactions(
+                data_dir, tuple(filename for filename, _, _ in split_data)
+            )
 
-        np.testing.assert_array_equal(ranks, [[3, 2, 1, 4]])
+        np.testing.assert_array_equal(users, [0, 1, 2, 6, 7])
+        np.testing.assert_array_equal(items, [3, 4, 5, 8, 9])
 
 
 if __name__ == "__main__":

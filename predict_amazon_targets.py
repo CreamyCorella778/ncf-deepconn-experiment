@@ -47,11 +47,17 @@ def _load_encoders(data_dir: Path) -> tuple:
         raise ValueError(f"Invalid Amazon ID encoders in {encoder_path}") from error
 
 
-def _load_interactions(data_dir: Path) -> tuple:
+def _load_interactions(
+    data_dir: Path,
+    split_files: tuple[str, ...] = (
+        "train_ratings.parquet",
+        "val_ratings.parquet",
+        "test_ratings.parquet",
+    ),
+) -> tuple[np.ndarray, np.ndarray]:
     """Load (user_idx, item_idx) interactions used to build clean masks.
 
-    Looks for the same encoded arrays used by the model. Falls back to
-    reading a pairs file if present.
+    Reads encoded arrays, rating splits, or a pairs file, in that order.
     """
     # Try the standard encoded files produced by the Amazon pipeline.
     candidates = [
@@ -66,6 +72,23 @@ def _load_interactions(data_dir: Path) -> tuple:
                 np.load(up).astype(np.int64),
                 np.load(ip).astype(np.int64),
             )
+    split_paths = [
+        path if path.is_absolute() else data_dir / path
+        for path in (Path(file) for file in split_files)
+    ]
+    if split_paths and all(path.is_file() for path in split_paths):
+        interactions = [
+            pd.read_parquet(path, columns=["user_idx", "item_idx"])
+            for path in split_paths
+        ]
+        return (
+            np.concatenate(
+                [frame["user_idx"].to_numpy(np.int64) for frame in interactions]
+            ),
+            np.concatenate(
+                [frame["item_idx"].to_numpy(np.int64) for frame in interactions]
+            ),
+        )
     # Fallback: parquet/csv of pairs.
     for pairs_file in (
         "interactions.parquet",
@@ -80,8 +103,9 @@ def _load_interactions(data_dir: Path) -> tuple:
             icol = "item_idx" if "item_idx" in df.columns else df.columns[1]
             return df[ucol].to_numpy(np.int64), df[icol].to_numpy(np.int64)
     raise FileNotFoundError(
-        f"Could not find interaction arrays or pairs file in {data_dir}. "
-        "Need user/item encoded arrays or an interactions file to build clean masks."
+        f"Could not find interaction data in {data_dir}. "
+        "Need encoded arrays, all rating splits, or an interactions file "
+        "to build clean masks."
     )
 
 
@@ -363,7 +387,14 @@ def main():
     user_encoder, item_encoder = _load_encoders(data_dir)
 
     # Load interactions to build the clean mask + popularity for niche targets.
-    raw_users, raw_items = _load_interactions(data_dir)
+    raw_users, raw_items = _load_interactions(
+        data_dir,
+        (
+            cfg["data"]["train_file"],
+            cfg["data"]["val_file"],
+            cfg["data"]["test_file"],
+        ),
+    )
     n_users = len(user_encoder.classes_)
     n_items = len(item_encoder.classes_)
     seen = _build_seen_map(raw_users, raw_items, n_users, n_items)
