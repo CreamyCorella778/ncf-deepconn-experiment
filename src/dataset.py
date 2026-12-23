@@ -8,9 +8,9 @@ from torch.utils.data import Dataset
 
 class NCFDataset(Dataset):
     def __init__(self, df: pd.DataFrame):
-        self.users = torch.from_numpy(df["user_idx"].values)
-        self.items = torch.from_numpy(df["item_idx"].values)
-        self.ratings = torch.from_numpy(df["rating"].values)
+        self.users = torch.from_numpy(df["user_idx"].to_numpy(copy=True))
+        self.items = torch.from_numpy(df["item_idx"].to_numpy(copy=True))
+        self.ratings = torch.from_numpy(df["rating"].to_numpy(copy=True))
 
     def __len__(self):
         return len(self.ratings)
