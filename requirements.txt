@@ -1,9 +1,0 @@
-datasets
-numpy
-pandas
-pyarrow
-scikit-learn
-langdetect
-PyYAML
-torch
-wandb

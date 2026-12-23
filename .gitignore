@@ -1,9 +1,0 @@
-data/*
-!data/preprocess.py
-!data/statistics.py
-!data/amazon_yearly_statistics.py
-*.pt
-*.pkl
-*.parquet
-__pycache__/
-.venv/
