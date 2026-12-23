@@ -7,4 +7,6 @@ data/*
 *.parquet
 __pycache__/
 .venv/
-.dat
+*.dat
+results/
+ml-1m/
