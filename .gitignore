@@ -11,3 +11,4 @@ __pycache__/
 results/
 ml-1m/
 portable_deepconn/
+*.pdf
