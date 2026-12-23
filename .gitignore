@@ -10,3 +10,4 @@ __pycache__/
 *.dat
 results/
 ml-1m/
+portable_deepconn/
