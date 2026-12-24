@@ -393,8 +393,9 @@ def main():
         args.negative_seed + 1,
         validation_negatives_file,
     )
+    # Test items must never be visible during training or negative sampling.
     all_interactions = pd.concat(
-        [train_df, validation_df, test_df], ignore_index=True
+        [train_df, validation_df], ignore_index=True
     )
     seen_items_by_user = build_seen_items_by_user(all_interactions, num_users)
     print(

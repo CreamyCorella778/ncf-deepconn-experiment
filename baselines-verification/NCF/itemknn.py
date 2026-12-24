@@ -12,14 +12,20 @@ import torch
 from scipy.sparse import csr_matrix
 
 SCRIPT_DIR = Path(__file__).resolve().parent
+ROOT = SCRIPT_DIR.parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
+from src.metrics import build_seen_items_index
 from baseline_utils import (
     evaluate_ranking,
     evaluation_metadata,
+    get_or_create_negative_samples,
     load_dataset_splits,
     prepare_ranking_evaluation,
+    ranking_positives,
     save_id_mappings,
 )
 
@@ -56,21 +62,17 @@ class ItemKNN:
         self.ratings_matrix = csr_matrix(
             (values, (users, items)), shape=(self.num_users, self.num_items)
         )
-        centered = csr_matrix(
-            (values - self.user_means[users], (users, items)),
-            shape=(self.num_users, self.num_items),
-        )
-        observed = csr_matrix(
+        binary = csr_matrix(
             (np.ones(len(users), dtype=np.float32), (users, items)),
             shape=(self.num_users, self.num_items),
         )
-        dot_products = (centered.T @ centered).tocoo()
+        dot_products = (binary.T @ binary).tocoo()
         item_norms = np.sqrt(
-            np.asarray(centered.power(2).sum(axis=0)).reshape(-1)
+            np.asarray(binary.power(2).sum(axis=0)).reshape(-1)
         )
         self.similarity_rows = dot_products.row.astype(np.int64, copy=False)
         self.similarity_cols = dot_products.col.astype(np.int64, copy=False)
-        self.common_counts = (observed.T @ observed).tocsr()
+        self.common_counts = (binary.T @ binary).tocsr()
         edge_counts = np.asarray(
             self.common_counts[self.similarity_rows, self.similarity_cols]
         ).reshape(-1)
@@ -262,6 +264,18 @@ def main():
         negatives_file,
     )
     model = ItemKNN(num_users, num_items).fit(train_df)
+    validation_seen_index = build_seen_items_index(
+        [train_df], num_users, num_items
+    )
+    validation_positives = ranking_positives(
+        validation_df, args.positive_threshold, args.seed + 1
+    )
+    validation_negatives = get_or_create_negative_samples(
+        validation_positives,
+        validation_seen_index,
+        args.negative_seed + 1,
+        output_dir / "validation_negatives.json",
+    )
 
     grid = list(
         itertools.product(
@@ -284,18 +298,31 @@ def main():
             "min_common": min_common,
         }
         metrics = rating_metrics(model, validation_df, params)
+        ranking_validation_metrics = evaluate_ranking(
+            model,
+            validation_positives,
+            validation_negatives,
+            validation_seen_index,
+            torch.device("cpu"),
+        )
         result = {
             "trial": trial,
             **params,
             "val_rmse": metrics["rmse"],
             "val_mae": metrics["mae"],
+            "val_hr@10": ranking_validation_metrics["hr@10"],
+            "val_ndcg@10": ranking_validation_metrics["ndcg@10"],
         }
         trial_results.append(result)
         print(
             f"[Tuning] {trial}/{args.trials} {params} "
-            f"val_RMSE={metrics['rmse']:.4f} val_MAE={metrics['mae']:.4f}"
+            f"val_RMSE={metrics['rmse']:.4f} "
+            f"val_NDCG@10={ranking_validation_metrics['ndcg@10']:.4f}"
         )
-        if best_result is None or result["val_rmse"] < best_result["val_rmse"]:
+        if (
+            best_result is None
+            or result["val_ndcg@10"] > best_result["val_ndcg@10"]
+        ):
             best_result = result
 
     best_params = {
@@ -332,6 +359,8 @@ def main():
                 "best_params": best_params,
                 "best_validation_rmse": best_result["val_rmse"],
                 "best_validation_mae": best_result["val_mae"],
+                "best_validation_hr@10": best_result["val_hr@10"],
+                "best_validation_ndcg@10": best_result["val_ndcg@10"],
                 "metrics": metrics,
                 "checkpoint": str(checkpoint_path.resolve()),
                 "test_negatives_file": str(Path(negatives_file).resolve()),
@@ -341,7 +370,8 @@ def main():
         )
     save_id_mappings(experiment, output_dir)
     print(
-        f"[Selected] {best_params} val_RMSE={best_result['val_rmse']:.4f}"
+        f"[Selected] {best_params} "
+        f"val_NDCG@10={best_result['val_ndcg@10']:.4f}"
     )
     print(
         f"[Test] RMSE={metrics['rmse']:.4f} MAE={metrics['mae']:.4f} "

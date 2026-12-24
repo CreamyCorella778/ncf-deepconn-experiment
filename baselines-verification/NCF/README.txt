@@ -42,3 +42,21 @@ NCF and ItemKNN predict explicit ratings. ItemKNN tuning covers neighbor count,
 similarity shrinkage, and minimum co-rating count. BPR treats ratings at or
 above the threshold as positive feedback and samples negatives from items the
 user never rated; its tuning metric is validation NDCG@10.
+
+Training protocol
+-----------------
+
+NCF training uses binary labels: ratings >= 4 are positive and sampled unseen
+items are negative, at a 1:4 positive-negative ratio. NCF uses
+BCEWithLogitsLoss and tuning/early stopping are based on validation NDCG@10.
+Test MAE/RMSE are reported using a linear calibration of NCF logits fitted on
+train + validation explicit ratings.
+
+BPR training and validation sampling include only train and validation
+interactions when building the seen-item set. Test interactions are excluded
+from both negative sampling and seen-item construction during training.
+
+ItemKNN similarity is cosine similarity over a binary item co-occurrence
+matrix: an item pair's similarity is based on whether users interacted with
+both items, rather than on the 1-5 rating values. Explicit rating values remain
+available for its MAE/RMSE prediction fallback.

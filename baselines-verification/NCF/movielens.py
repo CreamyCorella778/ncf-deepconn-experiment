@@ -21,15 +21,15 @@ if str(SCRIPT_DIR) not in sys.path:
 
 from models.ncf import NCFModel
 from src.dataset import NCFDataset
-from src.metrics import evaluate_rmse_mae
-from src.train import fit, train_one_epoch
+from src.metrics import build_seen_items_index
 from src.utils import get_device, set_seed
 from baseline_utils import (
     evaluate_ranking,
-    evaluate_ratings,
     evaluation_metadata,
+    get_or_create_negative_samples,
     load_dataset_splits,
     prepare_ranking_evaluation,
+    ranking_positives,
     save_id_mappings,
 )
 
@@ -67,16 +67,60 @@ def build_model(params, num_users, num_items, device):
     ).to(device)
 
 
-def tune_parameters(
-    train_df,
-    validation_df,
-    num_users,
+def build_seen_items_by_user(ratings, num_users):
+    seen = [set() for _ in range(num_users)]
+    for user, item in ratings[["user_idx", "item_idx"]].itertuples(
+        index=False, name=None
+    ):
+        seen[int(user)].add(int(item))
+    return seen
+
+
+def sample_ncf_training_frame(
+    positive_ratings,
+    seen_items_by_user,
     num_items,
+    seed,
+    negative_ratio=4,
+):
+    rng = np.random.default_rng(seed)
+    users = positive_ratings["user_idx"].to_numpy(dtype=np.int64, copy=False)
+    items = positive_ratings["item_idx"].to_numpy(dtype=np.int64, copy=False)
+    positive_rows = []
+    negative_rows = []
+
+    for user, item in zip(users, items):
+        positive_rows.append((int(user), int(item), 1.0))
+        seen = seen_items_by_user[int(user)]
+        sampled_negatives = set(seen)
+        for _ in range(negative_ratio):
+            negative = int(rng.integers(0, num_items))
+            while negative in sampled_negatives:
+                negative = int(rng.integers(0, num_items))
+            negative_rows.append((int(user), negative, 0.0))
+            sampled_negatives.add(negative)
+
+    rows = positive_rows + negative_rows
+    rng.shuffle(rows)
+    return pd.DataFrame(rows, columns=["user_idx", "item_idx", "rating"]).astype(
+        {"user_idx": np.int64, "item_idx": np.int64, "rating": np.float32}
+    )
+
+
+def tune_parameters(
+    train_positives,
+    validation_positives,
+    validation_negatives,
+    seen_items_by_user,
+    seen_index,
+    num_items,
+    num_users,
     device,
     trials,
     epochs,
     patience,
     seed,
+    positive_threshold,
 ):
     rng = np.random.default_rng(seed)
     trial_results = []
@@ -87,65 +131,99 @@ def tune_parameters(
             params = sample_parameters(rng)
             set_seed(seed)
             model = build_model(params, num_users, num_items, device)
-            train_loader = make_loader(
-                train_df, params["batch_size"], True, device
-            )
-            validation_loader = make_loader(
-                validation_df, params["batch_size"], False, device
-            )
             optimizer = torch.optim.Adam(
                 model.parameters(),
                 lr=params["lr"],
                 weight_decay=params["weight_decay"],
             )
             checkpoint = Path(temp_dir) / f"trial_{trial}.pt"
+            criterion = torch.nn.BCEWithLogitsLoss()
+            best_ndcg = -1.0
+            best_epoch = 0
+            best_hr = 0.0
+            stale_epochs = 0
+            train_rng = np.random.default_rng(seed)
             print(f"\n[Tuning] Trial {trial}/{trials}: {params}")
-            model, history = fit(
-                model,
-                train_loader,
-                validation_loader,
-                optimizer,
-                torch.nn.MSELoss(),
-                device,
-                evaluate_rmse_mae,
-                epochs=epochs,
-                patience=patience,
-                ckpt_path=str(checkpoint),
-            )
-            best_epoch, _, best_rmse, best_mae = min(
-                history, key=lambda epoch_metrics: epoch_metrics[2]
-            )
+            for epoch in range(1, epochs + 1):
+                binary_train = sample_ncf_training_frame(
+                    train_positives,
+                    seen_items_by_user,
+                    num_items,
+                    int(train_rng.integers(0, np.iinfo(np.int64).max)),
+                    negative_ratio=4,
+                )
+                train_loader = make_loader(
+                    binary_train, params["batch_size"], True, device
+                )
+                model.train()
+                total_loss = 0.0
+                for users, items, labels in train_loader:
+                    users = users.to(device)
+                    items = items.to(device)
+                    labels = labels.to(device).float()
+                    logits = model(users, items)
+                    loss = criterion(logits, labels)
+                    optimizer.zero_grad()
+                    loss.backward()
+                    torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=5.0)
+                    optimizer.step()
+                    total_loss += loss.item() * len(labels)
+
+                ranking_metrics = evaluate_ranking(
+                    model,
+                    validation_positives,
+                    validation_negatives,
+                    seen_index,
+                    device,
+                )
+                ndcg = ranking_metrics["ndcg@10"]
+                hr = ranking_metrics["hr@10"]
+                print(
+                    f"Epoch {epoch:>3} | NCF BCE loss={total_loss / len(binary_train):.4f} "
+                    f"| HR@10={hr:.4f} | NDCG@10={ndcg:.4f}"
+                )
+                if ndcg > best_ndcg:
+                    best_ndcg = ndcg
+                    best_epoch = epoch
+                    best_hr = hr
+                    stale_epochs = 0
+                    torch.save(model.state_dict(), checkpoint)
+                else:
+                    stale_epochs += 1
+                    if stale_epochs >= patience:
+                        print(f"[EarlyStop] Stopped at epoch {epoch}.")
+                        break
+
+            model.load_state_dict(torch.load(checkpoint, map_location=device))
             result = {
                 "trial": trial,
                 "params": params,
                 "best_epoch": best_epoch,
-                "val_rmse": best_rmse,
-                "val_mae": best_mae,
+                "val_hr@10": best_hr,
+                "val_ndcg@10": best_ndcg,
             }
             trial_results.append(result)
-            if best_result is None or best_rmse < best_result["val_rmse"]:
+            if best_result is None or best_ndcg > best_result["val_ndcg@10"]:
                 best_result = result
 
     return best_result, trial_results
 
 
 def train_final_model(
-    train_df,
-    validation_df,
+    train_positives,
+    validation_positives,
+    seen_items_by_user,
+    num_items,
     params,
     best_epoch,
     num_users,
-    num_items,
     device,
     seed,
     checkpoint_path,
 ):
     set_seed(seed)
-    final_train_df = pd.concat(
-        [train_df, validation_df], ignore_index=True
-    )
-    train_loader = make_loader(
-        final_train_df, params["batch_size"], True, device
+    final_positives = pd.concat(
+        [train_positives, validation_positives], ignore_index=True
     )
     model = build_model(params, num_users, num_items, device)
     optimizer = torch.optim.Adam(
@@ -153,12 +231,40 @@ def train_final_model(
         lr=params["lr"],
         weight_decay=params["weight_decay"],
     )
-    criterion = torch.nn.MSELoss()
+    criterion = torch.nn.BCEWithLogitsLoss()
+    train_rng = np.random.default_rng(seed)
 
-    print(f"\n[Final training] Train + validation rows: {len(final_train_df):,}")
+    print(
+        f"\n[Final training] Train + validation positive interactions: "
+        f"{len(final_positives):,}"
+    )
     for epoch in range(1, best_epoch + 1):
-        loss = train_one_epoch(model, train_loader, optimizer, criterion, device)
-        print(f"Epoch {epoch}/{best_epoch} | Train MSE: {loss:.4f}")
+        binary_train = sample_ncf_training_frame(
+            final_positives,
+            seen_items_by_user,
+            num_items,
+            int(train_rng.integers(0, np.iinfo(np.int64).max)),
+            negative_ratio=4,
+        )
+        train_loader = make_loader(
+            binary_train, params["batch_size"], True, device
+        )
+        model.train()
+        total_loss = 0.0
+        for users, items, labels in train_loader:
+            users = users.to(device)
+            items = items.to(device)
+            labels = labels.to(device).float()
+            loss = criterion(model(users, items), labels)
+            optimizer.zero_grad()
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=5.0)
+            optimizer.step()
+            total_loss += loss.item() * len(labels)
+        print(
+            f"Epoch {epoch}/{best_epoch} | Train BCE: "
+            f"{total_loss / len(binary_train):.4f}"
+        )
 
     torch.save(
         {
@@ -180,6 +286,55 @@ def train_final_model(
         checkpoint_path,
     )
     return model
+
+
+@torch.no_grad()
+def predict_logits(model, frame, device, batch_size=8192):
+    model.eval()
+    scores = []
+    for start in range(0, len(frame), batch_size):
+        batch = frame.iloc[start : start + batch_size]
+        users = torch.as_tensor(
+            batch["user_idx"].to_numpy(dtype=np.int64, copy=True),
+            dtype=torch.long,
+            device=device,
+        )
+        items = torch.as_tensor(
+            batch["item_idx"].to_numpy(dtype=np.int64, copy=True),
+            dtype=torch.long,
+            device=device,
+        )
+        scores.append(model(users, items).detach().cpu().numpy())
+    return np.concatenate(scores).astype(np.float64)
+
+
+def fit_score_calibration(model, training_ratings, device):
+    scores = predict_logits(model, training_ratings, device)
+    ratings = training_ratings["rating"].to_numpy(dtype=np.float64, copy=False)
+    score_mean = float(scores.mean())
+    rating_mean = float(ratings.mean())
+    centered_scores = scores - score_mean
+    variance = float(np.dot(centered_scores, centered_scores))
+    slope = (
+        float(np.dot(centered_scores, ratings - rating_mean) / variance)
+        if variance > 1e-12
+        else 0.0
+    )
+    return {"slope": slope, "intercept": rating_mean - slope * score_mean}
+
+
+@torch.no_grad()
+def evaluate_calibrated_ratings(model, frame, calibration, device):
+    scores = predict_logits(model, frame, device)
+    predicted = np.clip(
+        calibration["slope"] * scores + calibration["intercept"], 1.0, 5.0
+    )
+    actual = frame["rating"].to_numpy(dtype=np.float32, copy=False)
+    errors = predicted - actual
+    return {
+        "rmse": float(np.sqrt(np.mean(np.square(errors)))),
+        "mae": float(np.mean(np.abs(errors))),
+    }
 
 
 def main():
@@ -257,37 +412,77 @@ def main():
         f"test={len(test_df):,}"
     )
 
+    train_positives = train_df.loc[
+        train_df["rating"] >= args.positive_threshold
+    ].reset_index(drop=True)
+    validation_positives = validation_df.loc[
+        validation_df["rating"] >= args.positive_threshold
+    ].reset_index(drop=True)
+    if train_positives.empty:
+        raise ValueError(
+            f"No training ratings meet positive threshold {args.positive_threshold:g}."
+        )
+    validation_ranking_positives = ranking_positives(
+        validation_df, args.positive_threshold, args.seed + 1
+    )
+    validation_seen_index = build_seen_items_index(
+        [train_df], num_users, num_items
+    )
+    validation_negatives = get_or_create_negative_samples(
+        validation_ranking_positives,
+        validation_seen_index,
+        args.negative_seed + 1,
+        output_dir / "validation_negatives.json",
+    )
+    tune_seen_items = build_seen_items_by_user(train_df, num_users)
+
     best_result, trial_results = tune_parameters(
-        train_df,
-        validation_df,
-        num_users,
+        train_positives,
+        validation_ranking_positives,
+        validation_negatives,
+        tune_seen_items,
+        validation_seen_index,
         num_items,
+        num_users,
         device,
         args.trials,
         args.epochs,
         args.patience,
         args.seed,
+        args.positive_threshold,
     )
     best_params = best_result["params"]
     print(
         f"\n[Selected] Trial {best_result['trial']}: "
-        f"validation RMSE={best_result['val_rmse']:.4f}, "
+        f"validation NDCG@10={best_result['val_ndcg@10']:.4f}, "
         f"epoch={best_result['best_epoch']}"
     )
 
     checkpoint_path = output_dir / "ncf_model.pt"
+    final_seen_items = build_seen_items_by_user(
+        pd.concat([train_df, validation_df], ignore_index=True),
+        num_users,
+    )
     model = train_final_model(
-        train_df,
-        validation_df,
+        train_positives,
+        validation_positives,
+        final_seen_items,
+        num_items,
         best_params,
         best_result["best_epoch"],
         num_users,
-        num_items,
         device,
         args.seed,
         checkpoint_path,
     )
-    rating_metrics = evaluate_ratings(model, test_df, device)
+    calibration = fit_score_calibration(
+        model,
+        pd.concat([train_df, validation_df], ignore_index=True),
+        device,
+    )
+    rating_metrics = evaluate_calibrated_ratings(
+        model, test_df, calibration, device
+    )
     ranking_metrics = evaluate_ranking(
         model, ranking_test, test_negatives, seen_index, device
     )
@@ -303,8 +498,8 @@ def main():
                 **result["params"],
                 "mlp_dims": list(result["params"]["mlp_dims"]),
                 "best_epoch": result["best_epoch"],
-                "val_rmse": result["val_rmse"],
-                "val_mae": result["val_mae"],
+                "val_hr@10": result["val_hr@10"],
+                "val_ndcg@10": result["val_ndcg@10"],
             }
             for result in trial_results
         ]
@@ -326,8 +521,8 @@ def main():
                     "mlp_dims": list(best_params["mlp_dims"]),
                 },
                 "best_epoch": best_result["best_epoch"],
-                "best_validation_rmse": best_result["val_rmse"],
-                "best_validation_mae": best_result["val_mae"],
+                "best_validation_hr@10": best_result["val_hr@10"],
+                "best_validation_ndcg@10": best_result["val_ndcg@10"],
                 "metrics": metrics,
                 "checkpoint": str(checkpoint_path.resolve()),
                 "test_negatives_file": str(Path(negatives_file).resolve()),
