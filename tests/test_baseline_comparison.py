@@ -1,6 +1,7 @@
 import sys
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 import pytest
 import torch
@@ -13,10 +14,13 @@ if str(BASELINE_DIR) not in sys.path:
 from baseline_utils import (
     NEGATIVES_PER_POSITIVE,
     build_seen_items_index,
+    build_train_validation_seen_index,
     evaluate_ranking,
     get_or_create_negative_samples,
     ranking_positives,
 )
+from itemknn import ItemKNN
+from movielens import sample_ncf_training_frame, sample_parameters
 
 
 class ConstantScorer(torch.nn.Module):
@@ -89,3 +93,84 @@ def test_existing_negative_file_must_match_seed_and_current_data(tmp_path):
 
     with pytest.raises(ValueError, match="do not match seed"):
         get_or_create_negative_samples(positives, seen_index, seed=2, path=path)
+
+
+def test_validation_negatives_use_only_train_and_validation_interactions():
+    experiment = {
+        "train": pd.DataFrame(
+            {"user_idx": [0], "item_idx": [0], "rating": [5.0]}
+        ),
+        "validation": pd.DataFrame(
+            {"user_idx": [0, 0], "item_idx": [1, 2], "rating": [5.0, 3.0]}
+        ),
+        "test": pd.DataFrame(
+            {"user_idx": [0], "item_idx": [3], "rating": [5.0]}
+        ),
+        "num_users": 1,
+        "num_items": 150,
+    }
+    seen_index = build_train_validation_seen_index(experiment)
+    positives = pd.DataFrame({"user_idx": [0], "item_idx": [1]})
+    negatives = get_or_create_negative_samples(
+        positives, seen_index, seed=13
+    )
+
+    assert set(seen_index.for_user(0)) == {0, 1, 2}
+    assert 3 not in seen_index.for_user(0)
+    assert 1 not in negatives[0]
+    assert len(negatives[0]) == NEGATIVES_PER_POSITIVE
+
+
+def test_ncf_samples_four_unseen_binary_negatives_per_positive():
+    positives = pd.DataFrame(
+        {"user_idx": [0, 0], "item_idx": [0, 1], "rating": [5.0, 4.0]}
+    )
+    seen_items = [{0, 1, 2}, set()]
+
+    sampled = sample_ncf_training_frame(
+        positives, seen_items, num_items=30, seed=7
+    )
+
+    assert len(sampled) == 10
+    assert sampled["rating"].value_counts().to_dict() == {0.0: 8, 1.0: 2}
+    assert set(sampled["rating"].unique()) == {0.0, 1.0}
+    assert not set(sampled.loc[sampled.rating == 0.0, "item_idx"]).intersection(
+        seen_items[0]
+    )
+    assert sample_ncf_training_frame(
+        positives, seen_items, num_items=30, seed=7
+    ).equals(sampled)
+    assert not sample_ncf_training_frame(
+        positives, seen_items, num_items=30, seed=8
+    ).equals(sampled)
+
+
+def test_ncf_parameter_search_uses_zero_dropout_and_paper_learning_rates():
+    params = sample_parameters(np.random.default_rng(42))
+
+    assert params["dropout"] == 0.0
+    assert params["lr"] in {0.0005, 0.001}
+
+
+def test_itemknn_ranking_scores_use_positive_binary_interactions():
+    ratings = pd.DataFrame(
+        {
+            "user_idx": [0, 0, 1, 1],
+            "item_idx": [0, 1, 0, 2],
+            "rating": [5.0, 2.0, 5.0, 5.0],
+        }
+    )
+    model = ItemKNN(num_users=2, num_items=3).fit(
+        ratings, positive_threshold=4.0
+    )
+    model.predict(
+        pd.DataFrame({"user_idx": [0], "item_idx": [2], "rating": [5.0]}),
+        neighbors=2,
+        shrinkage=0.0,
+        min_common=1,
+    )
+    users = torch.tensor([0, 0], dtype=torch.long)
+    items = torch.tensor([2, 1], dtype=torch.long)
+    scores = model(users, items)
+
+    assert scores[0] > scores[1]

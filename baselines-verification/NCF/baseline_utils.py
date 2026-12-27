@@ -24,6 +24,7 @@ from src.preprocessing import load_ratings
 RANKING_K = 10
 NEGATIVES_PER_POSITIVE = 100
 DATASETS = ("movielens", "amazon", "yelp")
+TRAINING_PROTOCOL_VERSION = "implicit-ranking-v2"
 
 
 def normalize_dataset_name(name):
@@ -290,6 +291,14 @@ def prepare_ranking_evaluation(
     return seen_index, positives, negatives
 
 
+def build_train_validation_seen_index(experiment):
+    return build_seen_items_index(
+        [experiment["train"], experiment["validation"]],
+        experiment["num_users"],
+        experiment["num_items"],
+    )
+
+
 def evaluate_ranking(model, positives, negatives, seen_index, device):
     return evaluate_sampled_ranking(
         model,
@@ -345,8 +354,10 @@ def evaluation_metadata(
     negative_seed,
     positives,
     negatives,
+    validation_negatives,
 ):
     return {
+        "training_protocol": TRAINING_PROTOCOL_VERSION,
         "dataset": experiment["dataset"],
         "data_dir": str(experiment["data_dir"]),
         "seed": experiment["seed"],
@@ -366,6 +377,9 @@ def evaluation_metadata(
         "negatives_per_positive": NEGATIVES_PER_POSITIVE,
         "negative_seed": negative_seed,
         "negative_samples_signature": hash_negative_samples(negatives),
+        "validation_negative_samples_signature": hash_negative_samples(
+            validation_negatives
+        ),
     }
 
 

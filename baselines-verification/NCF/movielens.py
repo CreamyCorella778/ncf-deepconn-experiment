@@ -21,9 +21,9 @@ if str(SCRIPT_DIR) not in sys.path:
 
 from models.ncf import NCFModel
 from src.dataset import NCFDataset
-from src.metrics import build_seen_items_index
 from src.utils import get_device, set_seed
 from baseline_utils import (
+    build_train_validation_seen_index,
     evaluate_ranking,
     evaluation_metadata,
     get_or_create_negative_samples,
@@ -35,15 +35,14 @@ from baseline_utils import (
 
 
 def sample_parameters(rng):
+    gmf_dim = int(rng.choice([32, 64]))
     return {
-        "lr": float(10 ** rng.uniform(math.log10(1e-4), math.log10(5e-3))),
+        "lr": float(rng.choice([5e-4, 1e-3])),
         "batch_size": int(rng.choice([128, 256, 512])),
-        "weight_decay": float(
-            10 ** rng.uniform(math.log10(1e-7), math.log10(1e-3))
-        ),
-        "dropout": float(rng.choice([0.0, 0.1, 0.2, 0.3, 0.4])),
-        "gmf_dim": int(rng.choice([16, 32, 64, 128])),
-        "mlp_dims": (64, 32, 16),
+        "weight_decay": float(rng.choice([0.0, 1e-6, 1e-5])),
+        "dropout": 0.0,
+        "gmf_dim": gmf_dim,
+        "mlp_dims": (2 * gmf_dim, gmf_dim, gmf_dim // 2),
     }
 
 
@@ -92,6 +91,11 @@ def sample_ncf_training_frame(
     for user, item in zip(users, items):
         positive_rows.append((int(user), int(item), 1.0))
         seen = seen_items_by_user[int(user)]
+        if num_items - len(seen) < negative_ratio:
+            raise ValueError(
+                f"User {int(user)} has fewer than {negative_ratio} unseen items "
+                "for NCF negative sampling."
+            )
         sampled_negatives = set(seen)
         for _ in range(negative_ratio):
             negative = int(rng.integers(0, num_items))
@@ -120,7 +124,6 @@ def tune_parameters(
     epochs,
     patience,
     seed,
-    positive_threshold,
 ):
     rng = np.random.default_rng(seed)
     trial_results = []
@@ -357,7 +360,7 @@ def main():
         help="MovieLens ratings filename, relative to --data-dir unless absolute.",
     )
     parser.add_argument("--trials", type=int, default=10)
-    parser.add_argument("--epochs", type=int, default=30)
+    parser.add_argument("--epochs", type=int, default=40)
     parser.add_argument("--patience", type=int, default=4)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--negative-seed", type=int, default=42)
@@ -374,6 +377,11 @@ def main():
         "--test-negatives-file",
         type=Path,
         help="Shared JSON file containing the fixed 100 negative items per user.",
+    )
+    parser.add_argument(
+        "--validation-negatives-file",
+        type=Path,
+        help="Shared validation negatives sampled against train + validation.",
     )
     args = parser.parse_args()
     if args.trials < 1 or args.epochs < 1 or args.patience < 1:
@@ -425,14 +433,13 @@ def main():
     validation_ranking_positives = ranking_positives(
         validation_df, args.positive_threshold, args.seed + 1
     )
-    validation_seen_index = build_seen_items_index(
-        [train_df], num_users, num_items
-    )
+    validation_seen_index = build_train_validation_seen_index(experiment)
     validation_negatives = get_or_create_negative_samples(
         validation_ranking_positives,
         validation_seen_index,
         args.negative_seed + 1,
-        output_dir / "validation_negatives.json",
+        args.validation_negatives_file
+        or output_dir / "validation_negatives_train_val.json",
     )
     tune_seen_items = build_seen_items_by_user(train_df, num_users)
 
@@ -449,7 +456,6 @@ def main():
         args.epochs,
         args.patience,
         args.seed,
-        args.positive_threshold,
     )
     best_params = best_result["params"]
     print(
@@ -513,6 +519,7 @@ def main():
                     args.negative_seed,
                     ranking_test,
                     test_negatives,
+                    validation_negatives,
                 ),
                 "model": "ncf",
                 "selected_trial": best_result["trial"],

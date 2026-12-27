@@ -20,6 +20,7 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 from baseline_utils import (
+    build_train_validation_seen_index,
     evaluate_ranking,
     evaluation_metadata,
     get_or_create_negative_samples,
@@ -156,7 +157,7 @@ def tune_parameters(
     validation,
     validation_negatives,
     seen_items_by_user,
-    seen_index,
+    validation_seen_index,
     num_users,
     num_items,
     device,
@@ -197,7 +198,7 @@ def tune_parameters(
                 model,
                 validation,
                 validation_negatives,
-                seen_index,
+                validation_seen_index,
                 device,
             )
             ndcg = metrics["ndcg@10"]
@@ -325,7 +326,7 @@ def main():
     parser.add_argument("--ratings-file", default="ratings.dat")
     parser.add_argument("--positive-threshold", type=float, default=4.0)
     parser.add_argument("--trials", type=int, default=8)
-    parser.add_argument("--epochs", type=int, default=20)
+    parser.add_argument("--epochs", type=int, default=40)
     parser.add_argument("--patience", type=int, default=4)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--negative-seed", type=int, default=42)
@@ -385,11 +386,12 @@ def main():
         test_negatives_file,
     )
     validation_negatives_file = args.validation_negatives_file or (
-        output_dir / "validation_negatives.json"
+        output_dir / "validation_negatives_train_val.json"
     )
+    validation_seen_index = build_train_validation_seen_index(experiment)
     validation_negatives = get_or_create_negative_samples(
         validation_positives,
-        seen_index,
+        validation_seen_index,
         args.negative_seed + 1,
         validation_negatives_file,
     )
@@ -411,7 +413,7 @@ def main():
         validation_positives,
         validation_negatives,
         seen_items_by_user,
-        seen_index,
+        validation_seen_index,
         num_users,
         num_items,
         device,
@@ -487,6 +489,7 @@ def main():
                     args.negative_seed,
                     test_positives,
                     test_negatives,
+                    validation_negatives,
                 ),
                 "model": "bpr",
                 "positive_threshold": args.positive_threshold,

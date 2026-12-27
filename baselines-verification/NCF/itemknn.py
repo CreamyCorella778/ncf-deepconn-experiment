@@ -18,8 +18,8 @@ if str(ROOT) not in sys.path:
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
-from src.metrics import build_seen_items_index
 from baseline_utils import (
+    build_train_validation_seen_index,
     evaluate_ranking,
     evaluation_metadata,
     get_or_create_negative_samples,
@@ -37,13 +37,14 @@ class ItemKNN:
         self.global_mean = 0.0
         self.user_means = None
         self.ratings_matrix = None
+        self.positive_interactions = None
         self.similarity_rows = None
         self.similarity_cols = None
         self.raw_similarities = None
         self.common_counts = None
         self.similarities = None
 
-    def fit(self, ratings):
+    def fit(self, ratings, positive_threshold=4.0):
         users = ratings["user_idx"].to_numpy(dtype=np.int64, copy=False)
         items = ratings["item_idx"].to_numpy(dtype=np.int64, copy=False)
         values = ratings["rating"].to_numpy(dtype=np.float32, copy=False)
@@ -62,10 +63,22 @@ class ItemKNN:
         self.ratings_matrix = csr_matrix(
             (values, (users, items)), shape=(self.num_users, self.num_items)
         )
+        positive_mask = values >= positive_threshold
+        if not positive_mask.any():
+            raise ValueError(
+                f"No item interactions meet positive threshold "
+                f"{positive_threshold:g}."
+            )
+        positive_users = users[positive_mask]
+        positive_items = items[positive_mask]
         binary = csr_matrix(
-            (np.ones(len(users), dtype=np.float32), (users, items)),
+            (
+                np.ones(len(positive_users), dtype=np.float32),
+                (positive_users, positive_items),
+            ),
             shape=(self.num_users, self.num_items),
         )
+        self.positive_interactions = binary
         dot_products = (binary.T @ binary).tocoo()
         item_norms = np.sqrt(
             np.asarray(binary.power(2).sum(axis=0)).reshape(-1)
@@ -170,10 +183,27 @@ class ItemKNN:
 
         return np.clip(predictions, 1.0, 5.0)
 
+    def _ranking_scores(self, users, items):
+        if self.similarities is None or self.positive_interactions is None:
+            raise RuntimeError("Configure ItemKNN before ranking.")
+        scores = np.zeros(len(users), dtype=np.float32)
+        for user_idx in np.unique(users):
+            query_rows = np.flatnonzero(users == user_idx)
+            positive_items = self.positive_interactions.getrow(
+                int(user_idx)
+            ).indices
+            if not len(positive_items):
+                continue
+            weights = self.similarities[items[query_rows], :][
+                :, positive_items
+            ].toarray()
+            scores[query_rows] = weights.sum(axis=1)
+        return scores
+
     def __call__(self, users, items):
         user_ids = users.detach().cpu().numpy().astype(np.int64, copy=False)
         item_ids = items.detach().cpu().numpy().astype(np.int64, copy=False)
-        scores = self._predict_pairs(user_ids, item_ids)
+        scores = self._ranking_scores(user_ids, item_ids)
         return torch.as_tensor(scores, dtype=torch.float32, device=users.device)
 
     def eval(self):
@@ -239,6 +269,11 @@ def main():
         type=Path,
         help="Shared JSON file containing the fixed 100 negative items per user.",
     )
+    parser.add_argument(
+        "--validation-negatives-file",
+        type=Path,
+        help="Shared validation negatives sampled against train + validation.",
+    )
     args = parser.parse_args()
     if args.trials < 1:
         parser.error("--trials must be positive.")
@@ -263,10 +298,10 @@ def main():
         args.negative_seed,
         negatives_file,
     )
-    model = ItemKNN(num_users, num_items).fit(train_df)
-    validation_seen_index = build_seen_items_index(
-        [train_df], num_users, num_items
+    model = ItemKNN(num_users, num_items).fit(
+        train_df, positive_threshold=args.positive_threshold
     )
+    validation_seen_index = build_train_validation_seen_index(experiment)
     validation_positives = ranking_positives(
         validation_df, args.positive_threshold, args.seed + 1
     )
@@ -274,7 +309,8 @@ def main():
         validation_positives,
         validation_seen_index,
         args.negative_seed + 1,
-        output_dir / "validation_negatives.json",
+        args.validation_negatives_file
+        or output_dir / "validation_negatives_train_val.json",
     )
 
     grid = list(
@@ -330,7 +366,8 @@ def main():
         for key in ("neighbors", "shrinkage", "min_common")
     }
     final_model = ItemKNN(num_users, num_items).fit(
-        pd.concat([train_df, validation_df], ignore_index=True)
+        pd.concat([train_df, validation_df], ignore_index=True),
+        positive_threshold=args.positive_threshold,
     )
     rating_test_metrics = rating_metrics(final_model, test_df, best_params)
     ranking_metrics = evaluate_ranking(
@@ -353,6 +390,7 @@ def main():
                     args.negative_seed,
                     ranking_test,
                     test_negatives,
+                    validation_negatives,
                 ),
                 "model": "itemknn",
                 "selected_trial": best_result["trial"],

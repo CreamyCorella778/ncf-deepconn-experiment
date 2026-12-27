@@ -21,6 +21,7 @@ from pmf import (
     PMFModel,
     build_parameter_grid,
     train_epoch as train_pmf_epoch,
+    tune_parameters as tune_pmf_parameters,
 )
 from compare_models import MODEL_SCRIPTS
 
@@ -77,6 +78,38 @@ def test_pmf_grid_subset_is_seeded_and_rejects_too_many_trials():
     )
     with pytest.raises(ValueError, match="between 1 and 20"):
         build_parameter_grid(trials=21)
+
+
+def test_pmf_tuning_runs_first_grid_trial(monkeypatch):
+    import pmf
+
+    monkeypatch.setattr(pmf, "train_epoch", lambda *args: 1.0)
+    monkeypatch.setattr(
+        pmf,
+        "evaluate_ratings",
+        lambda *args: {"rmse": 1.0, "mae": 0.5},
+    )
+    empty_ratings = pd.DataFrame(
+        {"user_idx": [], "item_idx": [], "rating": []}
+    )
+
+    best, results = tune_pmf_parameters(
+        empty_ratings,
+        empty_ratings,
+        num_users=1,
+        num_items=1,
+        global_mean=3.0,
+        device=torch.device("cpu"),
+        trials=1,
+        epochs=1,
+        patience=1,
+        seed=42,
+    )
+
+    assert len(results) == 1
+    assert best["best_epoch"] == 1
+    assert best["val_rmse"] == 1.0
+    assert best["params"]["regularization"] in REGULARIZATION_VALUES
 
 
 def test_cdl_builds_text_features_and_trains_joint_objective():

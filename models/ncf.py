@@ -11,7 +11,7 @@ class NCFModel(nn.Module):
         num_items: int,
         gmf_dim: int = 32,
         mlp_dims=(64, 32, 16),
-        dropout: float = 0.2,
+        dropout: float = 0.0,
     ):
         super().__init__()
         # GMF

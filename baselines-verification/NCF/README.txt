@@ -46,17 +46,28 @@ user never rated; its tuning metric is validation NDCG@10.
 Training protocol
 -----------------
 
-NCF training uses binary labels: ratings >= 4 are positive and sampled unseen
-items are negative, at a 1:4 positive-negative ratio. NCF uses
-BCEWithLogitsLoss and tuning/early stopping are based on validation NDCG@10.
+NCF training uses binary labels: ratings >= the configured positive threshold
+(4 by default) are positive and sampled unseen items are negative, at a 1:4
+positive-negative ratio. Four fresh negatives per positive are sampled again
+each epoch. NCF uses BCEWithLogitsLoss and tuning/early stopping are based on
+validation NDCG@10. Its search tests learning rates 0.0005/0.001, batch sizes
+128/256/512, dropout 0.0, and low/zero weight decay; GMF and MLP dimensions
+are matched at predictive-factor sizes 32/64. NCF currently trains NeuMF from
+scratch; GMF/MLP pretraining from the original paper is not implemented.
 Test MAE/RMSE are reported using a linear calibration of NCF logits fitted on
 train + validation explicit ratings.
+
+BPR and NCF allow up to 40 epochs by default, with early stopping controlled
+by validation NDCG@10 and the configured patience. Override --epochs if a longer
+training budget is desired.
 
 BPR training and validation sampling include only train and validation
 interactions when building the seen-item set. Test interactions are excluded
 from both negative sampling and seen-item construction during training.
+All three models use the same validation positive and negative candidate file;
+validation negative generation uses only train + validation interactions.
 
-ItemKNN similarity is cosine similarity over a binary item co-occurrence
-matrix: an item pair's similarity is based on whether users interacted with
-both items, rather than on the 1-5 rating values. Explicit rating values remain
-available for its MAE/RMSE prediction fallback.
+ItemKNN similarity and ranking scores use cosine similarity over a binary
+item co-occurrence matrix of positive interactions (ratings at or above the
+configured threshold), rather than the 1-5 rating values. Explicit rating
+values remain available for its MAE/RMSE predictions.

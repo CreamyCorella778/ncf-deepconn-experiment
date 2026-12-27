@@ -14,6 +14,8 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 from baseline_utils import (
+    TRAINING_PROTOCOL_VERSION,
+    build_train_validation_seen_index,
     get_or_create_negative_samples,
     load_dataset_splits,
     normalize_dataset_name,
@@ -27,6 +29,7 @@ MODEL_SCRIPTS = {
     "bpr": SCRIPT_DIR / "bpr.py",
 }
 COMPARISON_FIELDS = (
+    "training_protocol",
     "dataset",
     "data_dir",
     "seed",
@@ -42,6 +45,7 @@ COMPARISON_FIELDS = (
     "negatives_per_positive",
     "negative_seed",
     "negative_samples_signature",
+    "validation_negative_samples_signature",
 )
 
 
@@ -60,7 +64,7 @@ def parse_args():
     parser.add_argument("--data-dir", type=Path)
     parser.add_argument("--ratings-file", default="ratings.dat")
     parser.add_argument("--trials", type=int, default=8)
-    parser.add_argument("--epochs", type=int, default=20)
+    parser.add_argument("--epochs", type=int, default=40)
     parser.add_argument("--patience", type=int, default=4)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--negative-seed", type=int, default=42)
@@ -110,6 +114,11 @@ def load_summaries(dataset_root):
 def validate_conditions(summaries):
     reference_name = next(iter(summaries))
     reference = summaries[reference_name]
+    if reference.get("training_protocol") != TRAINING_PROTOCOL_VERSION:
+        raise ValueError(
+            "Stored summaries do not use the current training/evaluation "
+            "protocol; rerun all three models before comparing."
+        )
     for model_name, summary in summaries.items():
         mismatches = [
             field
@@ -148,10 +157,13 @@ def run_models(args, dataset, dataset_root):
         args.positive_threshold,
         args.seed + 1,
     )
-    validation_negatives_file = evaluation_root / "validation_negatives.json"
+    validation_seen_index = build_train_validation_seen_index(experiment)
+    validation_negatives_file = (
+        evaluation_root / "validation_negatives_train_val.json"
+    )
     get_or_create_negative_samples(
         validation_positives,
-        seen_index,
+        validation_seen_index,
         args.negative_seed + 1,
         validation_negatives_file,
     )
@@ -179,6 +191,12 @@ def run_models(args, dataset, dataset_root):
         ]
         if args.data_dir is not None:
             command.extend(["--data-dir", str(args.data_dir)])
+        command.extend(
+            [
+                "--validation-negatives-file",
+                str(validation_negatives_file),
+            ]
+        )
         if model_name in {"ncf", "bpr"}:
             command.extend(
                 [
@@ -188,13 +206,6 @@ def run_models(args, dataset, dataset_root):
                     str(args.patience),
                     "--device",
                     args.device,
-                ]
-            )
-        if model_name == "bpr":
-            command.extend(
-                [
-                    "--validation-negatives-file",
-                    str(validation_negatives_file),
                 ]
             )
         print(f"\n{'=' * 72}\nRunning {model_name.upper()}: {' '.join(command)}")
