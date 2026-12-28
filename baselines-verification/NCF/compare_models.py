@@ -64,14 +64,12 @@ def parse_args():
     parser.add_argument("--data-dir", type=Path)
     parser.add_argument("--ratings-file", default="ratings.dat")
     parser.add_argument("--trials", type=int, default=8)
-    parser.add_argument("--epochs", type=int, default=40)
+    parser.add_argument("--epochs", type=int, default=60)
     parser.add_argument("--patience", type=int, default=4)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--negative-seed", type=int, default=42)
     parser.add_argument("--positive-threshold", type=float, default=4.0)
-    parser.add_argument(
-        "--device", choices=("auto", "cpu", "cuda"), default="auto"
-    )
+    parser.add_argument("--device", choices=("auto", "cpu", "cuda"), default="auto")
     parser.add_argument(
         "--output-dir",
         type=Path,
@@ -158,9 +156,7 @@ def run_models(args, dataset, dataset_root):
         args.seed + 1,
     )
     validation_seen_index = build_train_validation_seen_index(experiment)
-    validation_negatives_file = (
-        evaluation_root / "validation_negatives_train_val.json"
-    )
+    validation_negatives_file = evaluation_root / "validation_negatives_train_val.json"
     get_or_create_negative_samples(
         validation_positives,
         validation_seen_index,
@@ -210,6 +206,7 @@ def run_models(args, dataset, dataset_root):
             )
         print(f"\n{'=' * 72}\nRunning {model_name.upper()}: {' '.join(command)}")
         subprocess.run(command, cwd=ROOT, check=True)
+
 
 def save_comparison(dataset_root, summaries, conditions):
     rows = []
@@ -262,9 +259,7 @@ def main():
         "positive_threshold": args.positive_threshold,
     }
     mismatches = [
-        key
-        for key, value in expected_conditions.items()
-        if conditions[key] != value
+        key for key, value in expected_conditions.items() if conditions[key] != value
     ]
     if mismatches:
         raise ValueError(
