@@ -14,6 +14,7 @@ if str(BASELINE_DIR) not in sys.path:
 from baseline_utils import (
     NEGATIVES_PER_POSITIVE,
     build_seen_items_index,
+    evaluation_metadata,
     build_train_validation_seen_index,
     default_positive_threshold,
     evaluate_ranking,
@@ -96,6 +97,32 @@ def test_existing_negative_file_must_match_seed_and_current_data(tmp_path):
 
     with pytest.raises(ValueError, match="do not match seed"):
         get_or_create_negative_samples(positives, seen_index, seed=2, path=path)
+
+
+def test_evaluation_metadata_allows_rating_models_without_validation_negatives():
+    experiment = {
+        "dataset": "amazon",
+        "data_dir": Path("/tmp/amazon"),
+        "seed": 42,
+        "split_signature": "split",
+        "num_users": 2,
+        "num_items": 3,
+        "train": pd.DataFrame({"user_idx": [0], "item_idx": [0], "rating": [4.0]}),
+        "validation": pd.DataFrame({"user_idx": [0], "item_idx": [1], "rating": [5.0]}),
+        "test": pd.DataFrame({"user_idx": [1], "item_idx": [2], "rating": [3.0]}),
+    }
+    positives = pd.DataFrame({"user_idx": [1], "item_idx": [2]})
+    negatives = {1: [0]}
+
+    metadata = evaluation_metadata(
+        experiment,
+        positive_threshold=4.0,
+        negative_seed=42,
+        positives=positives,
+        negatives=negatives,
+    )
+
+    assert metadata["validation_negative_samples_signature"] is None
 
 
 def test_validation_negatives_use_only_train_and_validation_interactions():

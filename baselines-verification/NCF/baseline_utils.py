@@ -356,7 +356,7 @@ def evaluation_metadata(
     negative_seed,
     positives,
     negatives,
-    validation_negatives,
+    validation_negatives=None,
 ):
     return {
         "training_protocol": TRAINING_PROTOCOL_VERSION,
@@ -379,8 +379,10 @@ def evaluation_metadata(
         "negatives_per_positive": NEGATIVES_PER_POSITIVE,
         "negative_seed": negative_seed,
         "negative_samples_signature": hash_negative_samples(negatives),
-        "validation_negative_samples_signature": hash_negative_samples(
-            validation_negatives
+        "validation_negative_samples_signature": (
+            hash_negative_samples(validation_negatives)
+            if validation_negatives is not None
+            else None
         ),
     }
 
