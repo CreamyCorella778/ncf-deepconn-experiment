@@ -24,7 +24,7 @@ from src.preprocessing import load_ratings
 RANKING_K = 10
 NEGATIVES_PER_POSITIVE = 100
 DATASETS = ("movielens", "amazon", "yelp")
-TRAINING_PROTOCOL_VERSION = "implicit-ranking-v2"
+TRAINING_PROTOCOL_VERSION = "implicit-ranking-v3"
 
 
 def normalize_dataset_name(name):
@@ -36,6 +36,10 @@ def normalize_dataset_name(name):
             f"Unsupported dataset {name!r}; choose movielens, amazon_books, or yelp."
         )
     return normalized
+
+
+def default_positive_threshold(dataset):
+    return 1.0 if normalize_dataset_name(dataset) == "movielens" else 4.0
 
 
 def load_movielens(ratings_path):
@@ -64,30 +68,28 @@ def load_movielens(ratings_path):
     item_to_idx = {item_id: idx for idx, item_id in enumerate(item_ids)}
     ratings["user_idx"] = ratings["user_id"].map(user_to_idx).astype(np.int64)
     ratings["item_idx"] = ratings["item_id"].map(item_to_idx).astype(np.int64)
-    return ratings[["user_idx", "item_idx", "rating"]], user_to_idx, item_to_idx
+    return (
+        ratings[["user_idx", "item_idx", "rating", "timestamp"]],
+        user_to_idx,
+        item_to_idx,
+    )
 
 
-def split_by_user(ratings, seed, validation_fraction=0.1, test_fraction=0.1):
-    """Make deterministic per-user splits, keeping every user in the train set."""
-    if validation_fraction <= 0 or test_fraction <= 0:
-        raise ValueError("Validation and test fractions must be positive.")
-    if validation_fraction + test_fraction >= 1:
-        raise ValueError("Validation and test fractions must sum to less than 1.")
-
-    rng = np.random.default_rng(seed)
+def split_by_user(ratings):
+    """Keep each user's last rating for test and second-last for validation."""
+    if "timestamp" not in ratings.columns:
+        raise ValueError("Timestamp-based splits require a timestamp column.")
     train_rows, validation_rows, test_rows = [], [], []
     for _, group in ratings.groupby("user_idx", sort=True):
+        group = group.sort_values(
+            ["timestamp", "item_idx"], kind="mergesort"
+        )
         rows = group.index.to_numpy()
         if len(rows) < 3:
             raise ValueError("Each user must have at least three ratings to split.")
-        rows = rng.permutation(rows)
-        test_count = max(1, int(round(len(rows) * test_fraction)))
-        validation_count = max(1, int(round(len(rows) * validation_fraction)))
-        if test_count + validation_count >= len(rows):
-            raise ValueError("Split fractions leave no training ratings for a user.")
-        test_rows.extend(rows[:test_count])
-        validation_rows.extend(rows[test_count : test_count + validation_count])
-        train_rows.extend(rows[test_count + validation_count :])
+        train_rows.extend(rows[:-2])
+        validation_rows.append(rows[-2])
+        test_rows.append(rows[-1])
 
     columns = ["user_idx", "item_idx", "rating"]
     return tuple(
@@ -120,7 +122,7 @@ def load_dataset_splits(dataset, data_dir=None, ratings_file="ratings.dat", seed
         if not ratings_path.is_absolute():
             ratings_path = data_dir / ratings_path
         ratings, user_to_idx, item_to_idx = load_movielens(ratings_path)
-        train, validation, test = split_by_user(ratings, seed)
+        train, validation, test = split_by_user(ratings)
     else:
         train = load_ratings(data_dir, "train_ratings.parquet")
         validation = load_ratings(data_dir, "val_ratings.parquet")

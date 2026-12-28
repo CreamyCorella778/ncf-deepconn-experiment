@@ -11,11 +11,14 @@ For Amazon Books, use --dataset amazon (the processed data is under
 data/processed/amazon). Amazon and Yelp read the project's
 train_ratings.parquet, val_ratings.parquet, and test_ratings.parquet files.
 MovieLens reads ml-1m/ratings.dat and creates reproducible per-user splits.
+For MovieLens, each user's latest timestamp is the test interaction, the
+second-latest is validation, and all earlier interactions are training data.
 
 The comparison command runs all three models with the same data splits, seed,
 test positives, and saved negative candidates. For each eligible test user it
-chooses one random held-out rating >= 4, then ranks that item against the same
-100 randomly sampled items the user never rated (101 candidates total).
+chooses one random held-out rating >= the configured positive threshold, then
+ranks that item against the same 100 randomly sampled items the user never
+rated (101 candidates total).
 HR@10 and NDCG@10 are calculated from those rankings. MAE and RMSE use every
 explicit test rating. BPR's scores are mapped to the 1-5 rating scale using a
 linear calibration fitted only on train + validation ratings.
@@ -34,9 +37,11 @@ Each model can also be run independently:
     python baselines-verification/NCF/bpr.py --dataset movielens
 
 Use the same --seed, --negative-seed, and --positive-threshold for independent
-runs. To tune more quickly, lower --trials, --epochs, or --patience. The default
-ranking threshold is 4.0; use --positive-threshold to change it consistently
-across models. --data-dir can override the standard dataset directory.
+runs. To tune more quickly, lower --trials, --epochs, or --patience. The
+default positive threshold is 1.0 for MovieLens (all observed ratings are
+positive) and 4.0 for Amazon/Yelp. Use --positive-threshold to override it
+consistently across models. --data-dir can override the standard dataset
+directory.
 
 NCF and ItemKNN predict explicit ratings. ItemKNN tuning covers neighbor count,
 similarity shrinkage, and minimum co-rating count. BPR treats ratings at or
@@ -47,13 +52,15 @@ Training protocol
 -----------------
 
 NCF training uses binary labels: ratings >= the configured positive threshold
-(4 by default) are positive and sampled unseen items are negative, at a 1:4
-positive-negative ratio. Four fresh negatives per positive are sampled again
-each epoch. NCF uses BCEWithLogitsLoss and tuning/early stopping are based on
-validation NDCG@10. Its search tests learning rates 0.0005/0.001, batch sizes
-128/256/512, dropout 0.0, and low/zero weight decay; GMF and MLP dimensions
-are matched at predictive-factor sizes 32/64. NCF currently trains NeuMF from
-scratch; GMF/MLP pretraining from the original paper is not implemented.
+are positive and sampled unseen items are negative, at a 1:4 positive-negative
+ratio. Four fresh negatives per positive are sampled again each epoch. GMF and
+MLP are pretrained separately with Adam for 10 epochs by default
+(`--pretrain-epochs`), then their weights initialize NeuMF with alpha=0.5.
+NeuMF is fine-tuned with vanilla SGD. NCF uses BCEWithLogitsLoss and
+tuning/early stopping are based on validation NDCG@10. Its search tests SGD
+learning rates 0.01/0.05, batch sizes 128/256/512, dropout 0.0, and low/zero
+weight decay; GMF and MLP dimensions are matched at predictive-factor sizes
+32/64.
 Test MAE/RMSE are reported using a linear calibration of NCF logits fitted on
 train + validation explicit ratings.
 

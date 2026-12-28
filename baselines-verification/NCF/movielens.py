@@ -19,11 +19,12 @@ if str(ROOT) not in sys.path:
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
-from models.ncf import NCFModel
+from models.ncf import GMFModel, MLPModel, NCFModel
 from src.dataset import NCFDataset
 from src.utils import get_device, set_seed
 from baseline_utils import (
     build_train_validation_seen_index,
+    default_positive_threshold,
     evaluate_ranking,
     evaluation_metadata,
     get_or_create_negative_samples,
@@ -37,7 +38,7 @@ from baseline_utils import (
 def sample_parameters(rng):
     gmf_dim = int(rng.choice([32, 64]))
     return {
-        "lr": float(rng.choice([5e-4, 1e-3])),
+        "lr": float(rng.choice([1e-2, 5e-2])),
         "batch_size": int(rng.choice([128, 256, 512])),
         "weight_decay": float(rng.choice([0.0, 1e-6, 1e-5])),
         "dropout": 0.0,
@@ -64,6 +65,68 @@ def build_model(params, num_users, num_items, device):
         mlp_dims=tuple(params["mlp_dims"]),
         dropout=params["dropout"],
     ).to(device)
+
+
+def pretrain_branches(
+    train_positives,
+    seen_items_by_user,
+    num_items,
+    params,
+    num_users,
+    device,
+    seed,
+    epochs,
+):
+    set_seed(seed)
+    gmf_model = GMFModel(
+        num_users, num_items, params["gmf_dim"]
+    ).to(device)
+    mlp_model = MLPModel(
+        num_users,
+        num_items,
+        tuple(params["mlp_dims"]),
+        params["dropout"],
+    ).to(device)
+    gmf_optimizer = torch.optim.Adam(
+        gmf_model.parameters(),
+        lr=1e-3,
+        weight_decay=params["weight_decay"],
+    )
+    mlp_optimizer = torch.optim.Adam(
+        mlp_model.parameters(),
+        lr=1e-3,
+        weight_decay=params["weight_decay"],
+    )
+    criterion = torch.nn.BCEWithLogitsLoss()
+    train_rng = np.random.default_rng(seed)
+
+    print(f"[Pre-training] GMF and MLP separately for {epochs} epochs with Adam.")
+    for epoch in range(1, epochs + 1):
+        binary_train = sample_ncf_training_frame(
+            train_positives,
+            seen_items_by_user,
+            num_items,
+            int(train_rng.integers(0, np.iinfo(np.int64).max)),
+            negative_ratio=4,
+        )
+        train_loader = make_loader(
+            binary_train, params["batch_size"], True, device
+        )
+        for model, optimizer in (
+            (gmf_model, gmf_optimizer),
+            (mlp_model, mlp_optimizer),
+        ):
+            model.train()
+            for users, items, labels in train_loader:
+                users = users.to(device)
+                items = items.to(device)
+                labels = labels.to(device).float()
+                loss = criterion(model(users, items), labels)
+                optimizer.zero_grad()
+                loss.backward()
+                optimizer.step()
+
+    return gmf_model, mlp_model
 
 
 def build_seen_items_by_user(ratings, num_users):
@@ -122,6 +185,7 @@ def tune_parameters(
     device,
     trials,
     epochs,
+    pretrain_epochs,
     patience,
     seed,
 ):
@@ -132,13 +196,24 @@ def tune_parameters(
     with tempfile.TemporaryDirectory(prefix="movielens-ncf-") as temp_dir:
         for trial in range(1, trials + 1):
             params = sample_parameters(rng)
-            set_seed(seed)
+            gmf_model, mlp_model = pretrain_branches(
+                train_positives,
+                seen_items_by_user,
+                num_items,
+                params,
+                num_users,
+                device,
+                seed + trial,
+                pretrain_epochs,
+            )
             model = build_model(params, num_users, num_items, device)
-            optimizer = torch.optim.Adam(
+            model.load_pretrained(gmf_model, mlp_model, alpha=0.5)
+            optimizer = torch.optim.SGD(
                 model.parameters(),
                 lr=params["lr"],
                 weight_decay=params["weight_decay"],
             )
+            del gmf_model, mlp_model
             checkpoint = Path(temp_dir) / f"trial_{trial}.pt"
             criterion = torch.nn.BCEWithLogitsLoss()
             best_ndcg = -1.0
@@ -223,17 +298,30 @@ def train_final_model(
     device,
     seed,
     checkpoint_path,
+    pretrain_epochs,
 ):
     set_seed(seed)
     final_positives = pd.concat(
         [train_positives, validation_positives], ignore_index=True
     )
+    gmf_model, mlp_model = pretrain_branches(
+        final_positives,
+        seen_items_by_user,
+        num_items,
+        params,
+        num_users,
+        device,
+        seed,
+        pretrain_epochs,
+    )
     model = build_model(params, num_users, num_items, device)
-    optimizer = torch.optim.Adam(
+    model.load_pretrained(gmf_model, mlp_model, alpha=0.5)
+    optimizer = torch.optim.SGD(
         model.parameters(),
         lr=params["lr"],
         weight_decay=params["weight_decay"],
     )
+    del gmf_model, mlp_model
     criterion = torch.nn.BCEWithLogitsLoss()
     train_rng = np.random.default_rng(seed)
 
@@ -361,10 +449,11 @@ def main():
     )
     parser.add_argument("--trials", type=int, default=10)
     parser.add_argument("--epochs", type=int, default=40)
+    parser.add_argument("--pretrain-epochs", type=int, default=10)
     parser.add_argument("--patience", type=int, default=4)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--negative-seed", type=int, default=42)
-    parser.add_argument("--positive-threshold", type=float, default=4.0)
+    parser.add_argument("--positive-threshold", type=float)
     parser.add_argument(
         "--device", choices=("auto", "cpu", "cuda"), default="auto"
     )
@@ -384,15 +473,29 @@ def main():
         help="Shared validation negatives sampled against train + validation.",
     )
     args = parser.parse_args()
-    if args.trials < 1 or args.epochs < 1 or args.patience < 1:
-        parser.error("--trials, --epochs, and --patience must be positive.")
-    if not 1.0 <= args.positive_threshold <= 5.0:
+    if (
+        args.trials < 1
+        or args.epochs < 1
+        or args.pretrain_epochs < 1
+        or args.patience < 1
+    ):
+        parser.error(
+            "--trials, --epochs, --pretrain-epochs, and --patience must be positive."
+        )
+    if args.positive_threshold is not None and not (
+        1.0 <= args.positive_threshold <= 5.0
+    ):
         parser.error("--positive-threshold must be in [1, 5].")
     if args.device == "cuda" and not torch.cuda.is_available():
         parser.error("--device cuda was requested, but CUDA is unavailable.")
 
     experiment = load_dataset_splits(
         args.dataset, args.data_dir, args.ratings_file, args.seed
+    )
+    positive_threshold = (
+        args.positive_threshold
+        if args.positive_threshold is not None
+        else default_positive_threshold(experiment["dataset"])
     )
     output_dir = args.output_dir or (
         SCRIPT_DIR / "results" / experiment["dataset"] / "ncf"
@@ -406,7 +509,7 @@ def main():
     negatives_file = args.test_negatives_file or output_dir / "test_negatives.json"
     seen_index, ranking_test, test_negatives = prepare_ranking_evaluation(
         experiment,
-        args.positive_threshold,
+        positive_threshold,
         args.negative_seed,
         negatives_file,
     )
@@ -421,17 +524,17 @@ def main():
     )
 
     train_positives = train_df.loc[
-        train_df["rating"] >= args.positive_threshold
+        train_df["rating"] >= positive_threshold
     ].reset_index(drop=True)
     validation_positives = validation_df.loc[
-        validation_df["rating"] >= args.positive_threshold
+        validation_df["rating"] >= positive_threshold
     ].reset_index(drop=True)
     if train_positives.empty:
         raise ValueError(
-            f"No training ratings meet positive threshold {args.positive_threshold:g}."
+            f"No training ratings meet positive threshold {positive_threshold:g}."
         )
     validation_ranking_positives = ranking_positives(
-        validation_df, args.positive_threshold, args.seed + 1
+        validation_df, positive_threshold, args.seed + 1
     )
     validation_seen_index = build_train_validation_seen_index(experiment)
     validation_negatives = get_or_create_negative_samples(
@@ -454,6 +557,7 @@ def main():
         device,
         args.trials,
         args.epochs,
+        args.pretrain_epochs,
         args.patience,
         args.seed,
     )
@@ -480,6 +584,7 @@ def main():
         device,
         args.seed,
         checkpoint_path,
+        args.pretrain_epochs,
     )
     calibration = fit_score_calibration(
         model,
@@ -515,7 +620,7 @@ def main():
             {
                 **evaluation_metadata(
                     experiment,
-                    args.positive_threshold,
+                    positive_threshold,
                     args.negative_seed,
                     ranking_test,
                     test_negatives,
@@ -528,6 +633,8 @@ def main():
                     "mlp_dims": list(best_params["mlp_dims"]),
                 },
                 "best_epoch": best_result["best_epoch"],
+                "pretrain_epochs": args.pretrain_epochs,
+                "pretrain_alpha": 0.5,
                 "best_validation_hr@10": best_result["val_hr@10"],
                 "best_validation_ndcg@10": best_result["val_ndcg@10"],
                 "metrics": metrics,

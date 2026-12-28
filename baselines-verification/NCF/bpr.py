@@ -21,6 +21,7 @@ if str(SCRIPT_DIR) not in sys.path:
 
 from baseline_utils import (
     build_train_validation_seen_index,
+    default_positive_threshold,
     evaluate_ranking,
     evaluation_metadata,
     get_or_create_negative_samples,
@@ -324,7 +325,7 @@ def main():
     )
     parser.add_argument("--data-dir", type=Path)
     parser.add_argument("--ratings-file", default="ratings.dat")
-    parser.add_argument("--positive-threshold", type=float, default=4.0)
+    parser.add_argument("--positive-threshold", type=float)
     parser.add_argument("--trials", type=int, default=8)
     parser.add_argument("--epochs", type=int, default=40)
     parser.add_argument("--patience", type=int, default=4)
@@ -349,13 +350,20 @@ def main():
     args = parser.parse_args()
     if args.trials < 1 or args.epochs < 1 or args.patience < 1:
         parser.error("--trials, --epochs, and --patience must be positive.")
-    if not 1.0 <= args.positive_threshold <= 5.0:
+    if args.positive_threshold is not None and not (
+        1.0 <= args.positive_threshold <= 5.0
+    ):
         parser.error("--positive-threshold must be in [1, 5].")
     if args.device == "cuda" and not torch.cuda.is_available():
         parser.error("--device cuda was requested, but CUDA is unavailable.")
 
     experiment = load_dataset_splits(
         args.dataset, args.data_dir, args.ratings_file, args.seed
+    )
+    positive_threshold = (
+        args.positive_threshold
+        if args.positive_threshold is not None
+        else default_positive_threshold(experiment["dataset"])
     )
     output_dir = args.output_dir or (
         SCRIPT_DIR / "results" / experiment["dataset"] / "bpr"
@@ -365,14 +373,14 @@ def main():
     validation_df = experiment["validation"]
     test_df = experiment["test"]
     train_positives = train_df.loc[
-        train_df["rating"] >= args.positive_threshold
+        train_df["rating"] >= positive_threshold
     ].reset_index(drop=True)
     validation_positives = ranking_positives(
-        validation_df, args.positive_threshold, args.seed + 1
+        validation_df, positive_threshold, args.seed + 1
     )
     if train_positives.empty:
         raise ValueError(
-            f"No training ratings meet positive threshold {args.positive_threshold:g}."
+            f"No training ratings meet positive threshold {positive_threshold:g}."
         )
     num_users, num_items = experiment["num_users"], experiment["num_items"]
     device = get_device(args.device)
@@ -381,7 +389,7 @@ def main():
     )
     seen_index, test_positives, test_negatives = prepare_ranking_evaluation(
         experiment,
-        args.positive_threshold,
+        positive_threshold,
         args.negative_seed,
         test_negatives_file,
     )
@@ -405,7 +413,7 @@ def main():
         f"{len(train_positives):,} train positives, "
         f"{len(validation_positives):,} validation ranking positives, "
         f"{len(test_positives):,} test ranking positives; "
-        f"threshold >= {args.positive_threshold:g}, device={device}"
+        f"threshold >= {positive_threshold:g}, device={device}"
     )
 
     best, trial_results = tune_parameters(
@@ -425,7 +433,7 @@ def main():
     best_params = best["params"]
     checkpoint_path = output_dir / "bpr_model.pt"
     validation_train_positives = validation_df.loc[
-        validation_df["rating"] >= args.positive_threshold
+        validation_df["rating"] >= positive_threshold
     ].reset_index(drop=True)
     model = train_final_model(
         train_positives,
@@ -461,7 +469,7 @@ def main():
             "num_users": num_users,
             "num_items": num_items,
             "factors": best_params["factors"],
-            "positive_threshold": args.positive_threshold,
+            "positive_threshold": positive_threshold,
             "training_params": best_params,
             "score_calibration": score_calibration,
             "epochs": best["best_epoch"],
@@ -485,14 +493,14 @@ def main():
             {
                 **evaluation_metadata(
                     experiment,
-                    args.positive_threshold,
+                    positive_threshold,
                     args.negative_seed,
                     test_positives,
                     test_negatives,
                     validation_negatives,
                 ),
                 "model": "bpr",
-                "positive_threshold": args.positive_threshold,
+                "positive_threshold": positive_threshold,
                 "selected_trial": best["trial"],
                 "best_params": best_params,
                 "best_epoch": best["best_epoch"],

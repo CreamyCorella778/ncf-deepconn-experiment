@@ -15,11 +15,14 @@ from baseline_utils import (
     NEGATIVES_PER_POSITIVE,
     build_seen_items_index,
     build_train_validation_seen_index,
+    default_positive_threshold,
     evaluate_ranking,
     get_or_create_negative_samples,
     ranking_positives,
+    split_by_user,
 )
 from itemknn import ItemKNN
+from models.ncf import GMFModel, MLPModel, NCFModel
 from movielens import sample_ncf_training_frame, sample_parameters
 
 
@@ -145,11 +148,52 @@ def test_ncf_samples_four_unseen_binary_negatives_per_positive():
     ).equals(sampled)
 
 
-def test_ncf_parameter_search_uses_zero_dropout_and_paper_learning_rates():
+def test_ncf_parameter_search_uses_zero_dropout_and_sgd_learning_rates():
     params = sample_parameters(np.random.default_rng(42))
 
     assert params["dropout"] == 0.0
-    assert params["lr"] in {0.0005, 0.001}
+    assert params["lr"] in {0.01, 0.05}
+
+
+def test_movielens_split_holds_out_latest_and_second_latest_timestamps():
+    ratings = pd.DataFrame(
+        {
+            "user_idx": [0, 0, 0, 1, 1, 1],
+            "item_idx": [3, 1, 2, 5, 4, 6],
+            "rating": [3.0, 4.0, 5.0, 2.0, 3.0, 5.0],
+            "timestamp": [30, 10, 20, 300, 100, 200],
+        }
+    )
+
+    train, validation, test = split_by_user(ratings)
+
+    assert test.sort_values("user_idx")["item_idx"].tolist() == [3, 5]
+    assert validation.sort_values("user_idx")["item_idx"].tolist() == [2, 6]
+    assert train.groupby("user_idx").size().to_dict() == {0: 1, 1: 1}
+
+
+def test_dataset_defaults_make_all_movielens_ratings_positive():
+    assert default_positive_threshold("movielens") == 1.0
+    assert default_positive_threshold("amazon-books") == 4.0
+    assert default_positive_threshold("yelp") == 4.0
+
+
+def test_neumf_loads_weighted_gmf_and_mlp_pretraining():
+    gmf = GMFModel(num_users=2, num_items=3, gmf_dim=2)
+    mlp = MLPModel(num_users=2, num_items=3, mlp_dims=(4, 2))
+    model = NCFModel(num_users=2, num_items=3, gmf_dim=2, mlp_dims=(4, 2))
+    with torch.no_grad():
+        gmf.output.weight.fill_(2.0)
+        gmf.output.bias.fill_(4.0)
+        mlp.output.weight.fill_(6.0)
+        mlp.output.bias.fill_(8.0)
+
+    model.load_pretrained(gmf, mlp, alpha=0.5)
+
+    torch.testing.assert_close(
+        model.final.weight, torch.tensor([[1.0, 1.0, 3.0, 3.0]])
+    )
+    torch.testing.assert_close(model.final.bias, torch.tensor([6.0]))
 
 
 def test_itemknn_ranking_scores_use_positive_binary_interactions():

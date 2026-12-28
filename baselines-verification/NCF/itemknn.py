@@ -20,6 +20,7 @@ if str(SCRIPT_DIR) not in sys.path:
 
 from baseline_utils import (
     build_train_validation_seen_index,
+    default_positive_threshold,
     evaluate_ranking,
     evaluation_metadata,
     get_or_create_negative_samples,
@@ -260,7 +261,7 @@ def main():
     parser.add_argument("--trials", type=int, default=18)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--negative-seed", type=int, default=42)
-    parser.add_argument("--positive-threshold", type=float, default=4.0)
+    parser.add_argument("--positive-threshold", type=float)
     parser.add_argument(
         "--output-dir", type=Path, help="Defaults to results/<dataset>/itemknn."
     )
@@ -277,11 +278,18 @@ def main():
     args = parser.parse_args()
     if args.trials < 1:
         parser.error("--trials must be positive.")
-    if not 1.0 <= args.positive_threshold <= 5.0:
+    if args.positive_threshold is not None and not (
+        1.0 <= args.positive_threshold <= 5.0
+    ):
         parser.error("--positive-threshold must be in [1, 5].")
 
     experiment = load_dataset_splits(
         args.dataset, args.data_dir, args.ratings_file, args.seed
+    )
+    positive_threshold = (
+        args.positive_threshold
+        if args.positive_threshold is not None
+        else default_positive_threshold(experiment["dataset"])
     )
     output_dir = args.output_dir or (
         SCRIPT_DIR / "results" / experiment["dataset"] / "itemknn"
@@ -294,16 +302,16 @@ def main():
     negatives_file = args.test_negatives_file or output_dir / "test_negatives.json"
     seen_index, ranking_test, test_negatives = prepare_ranking_evaluation(
         experiment,
-        args.positive_threshold,
+        positive_threshold,
         args.negative_seed,
         negatives_file,
     )
     model = ItemKNN(num_users, num_items).fit(
-        train_df, positive_threshold=args.positive_threshold
+        train_df, positive_threshold=positive_threshold
     )
     validation_seen_index = build_train_validation_seen_index(experiment)
     validation_positives = ranking_positives(
-        validation_df, args.positive_threshold, args.seed + 1
+        validation_df, positive_threshold, args.seed + 1
     )
     validation_negatives = get_or_create_negative_samples(
         validation_positives,
@@ -367,7 +375,7 @@ def main():
     }
     final_model = ItemKNN(num_users, num_items).fit(
         pd.concat([train_df, validation_df], ignore_index=True),
-        positive_threshold=args.positive_threshold,
+        positive_threshold=positive_threshold,
     )
     rating_test_metrics = rating_metrics(final_model, test_df, best_params)
     ranking_metrics = evaluate_ranking(
@@ -386,7 +394,7 @@ def main():
             {
                 **evaluation_metadata(
                     experiment,
-                    args.positive_threshold,
+                    positive_threshold,
                     args.negative_seed,
                     ranking_test,
                     test_negatives,

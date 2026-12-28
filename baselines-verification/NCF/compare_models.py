@@ -16,6 +16,7 @@ if str(SCRIPT_DIR) not in sys.path:
 from baseline_utils import (
     TRAINING_PROTOCOL_VERSION,
     build_train_validation_seen_index,
+    default_positive_threshold,
     get_or_create_negative_samples,
     load_dataset_splits,
     normalize_dataset_name,
@@ -68,7 +69,7 @@ def parse_args():
     parser.add_argument("--patience", type=int, default=4)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--negative-seed", type=int, default=42)
-    parser.add_argument("--positive-threshold", type=float, default=4.0)
+    parser.add_argument("--positive-threshold", type=float)
     parser.add_argument("--device", choices=("auto", "cpu", "cuda"), default="auto")
     parser.add_argument(
         "--output-dir",
@@ -83,7 +84,9 @@ def parse_args():
     args = parser.parse_args()
     if args.trials < 1 or args.epochs < 1 or args.patience < 1:
         parser.error("--trials, --epochs, and --patience must be positive.")
-    if not 1.0 <= args.positive_threshold <= 5.0:
+    if args.positive_threshold is not None and not (
+        1.0 <= args.positive_threshold <= 5.0
+    ):
         parser.error("--positive-threshold must be in [1, 5].")
     if args.device == "cuda":
         import torch
@@ -242,6 +245,8 @@ def save_comparison(dataset_root, summaries, conditions):
 def main():
     args = parse_args()
     dataset = normalize_dataset_name(args.dataset)
+    if args.positive_threshold is None:
+        args.positive_threshold = default_positive_threshold(dataset)
     output_root = args.output_dir or (SCRIPT_DIR / "results")
     if not output_root.is_absolute():
         output_root = ROOT / output_root
