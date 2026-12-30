@@ -37,11 +37,12 @@ Each model can also be run independently:
     python baselines-verification/NCF/bpr.py --dataset movielens
 
 Use the same --seed, --negative-seed, and --positive-threshold for independent
-runs. To tune more quickly, lower --trials, --epochs, or --patience. The
-default positive threshold is 1.0 for MovieLens (all observed ratings are
-positive) and 4.0 for Amazon/Yelp. Use --positive-threshold to override it
-consistently across models. --data-dir can override the standard dataset
-directory.
+runs. To tune more quickly, lower --trials, --epochs, --pretrain-epochs, or
+--patience. A quick smoke run can use --trials 2 --epochs 15
+--pretrain-epochs 2 --patience 2. The default positive threshold is 1.0 for
+MovieLens (all observed ratings are positive) and 4.0 for Amazon/Yelp. Use
+--positive-threshold to override it consistently across models. --data-dir can
+override the standard dataset directory.
 
 NCF and ItemKNN predict explicit ratings. ItemKNN tuning covers neighbor count,
 similarity shrinkage, and minimum co-rating count. BPR treats ratings at or
@@ -55,7 +56,8 @@ NCF training uses binary labels: ratings >= the configured positive threshold
 are positive and sampled unseen items are negative, at a 1:4 positive-negative
 ratio. Four fresh negatives per positive are sampled again each epoch. GMF and
 MLP are pretrained separately with Adam for 10 epochs by default
-(`--pretrain-epochs`), then their weights initialize NeuMF with alpha=0.5.
+(`--pretrain-epochs`, also available in the comparison command), then their
+weights initialize NeuMF with alpha=0.5.
 NeuMF is fine-tuned with vanilla SGD. NCF uses BCEWithLogitsLoss and
 tuning/early stopping are based on validation NDCG@10. Its search tests SGD
 learning rates 0.01/0.05, batch sizes 128/256/512, dropout 0.0, and low/zero

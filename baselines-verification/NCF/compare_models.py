@@ -66,6 +66,7 @@ def parse_args():
     parser.add_argument("--ratings-file", default="ratings.dat")
     parser.add_argument("--trials", type=int, default=8)
     parser.add_argument("--epochs", type=int, default=60)
+    parser.add_argument("--pretrain-epochs", type=int, default=10)
     parser.add_argument("--patience", type=int, default=4)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--negative-seed", type=int, default=42)
@@ -82,8 +83,15 @@ def parse_args():
         help="Compare existing training_summary.json files without rerunning models.",
     )
     args = parser.parse_args()
-    if args.trials < 1 or args.epochs < 1 or args.patience < 1:
-        parser.error("--trials, --epochs, and --patience must be positive.")
+    if (
+        args.trials < 1
+        or args.epochs < 1
+        or args.pretrain_epochs < 1
+        or args.patience < 1
+    ):
+        parser.error(
+            "--trials, --epochs, --pretrain-epochs, and --patience must be positive."
+        )
     if args.positive_threshold is not None and not (
         1.0 <= args.positive_threshold <= 5.0
     ):
@@ -206,6 +214,10 @@ def run_models(args, dataset, dataset_root):
                     "--device",
                     args.device,
                 ]
+            )
+        if model_name == "ncf":
+            command.extend(
+                ["--pretrain-epochs", str(args.pretrain_epochs)]
             )
         print(f"\n{'=' * 72}\nRunning {model_name.upper()}: {' '.join(command)}")
         subprocess.run(command, cwd=ROOT, check=True)
