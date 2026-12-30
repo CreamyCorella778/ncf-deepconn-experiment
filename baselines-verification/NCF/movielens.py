@@ -39,7 +39,7 @@ def sample_parameters(rng):
     gmf_dim = int(rng.choice([32, 64]))
     return {
         "lr": float(rng.choice([1e-2, 5e-2])),
-        "batch_size": int(rng.choice([128, 256, 512])),
+        "batch_size": int(rng.choice([1024, 2048])),
         "weight_decay": float(rng.choice([0.0, 1e-6, 1e-5])),
         "dropout": 0.0,
         "gmf_dim": gmf_dim,
@@ -78,9 +78,7 @@ def pretrain_branches(
     epochs,
 ):
     set_seed(seed)
-    gmf_model = GMFModel(
-        num_users, num_items, params["gmf_dim"]
-    ).to(device)
+    gmf_model = GMFModel(num_users, num_items, params["gmf_dim"]).to(device)
     mlp_model = MLPModel(
         num_users,
         num_items,
@@ -109,9 +107,7 @@ def pretrain_branches(
             int(train_rng.integers(0, np.iinfo(np.int64).max)),
             negative_ratio=4,
         )
-        train_loader = make_loader(
-            binary_train, params["batch_size"], True, device
-        )
+        train_loader = make_loader(binary_train, params["batch_size"], True, device)
         for model, optimizer in (
             (gmf_model, gmf_optimizer),
             (mlp_model, mlp_optimizer),
@@ -337,9 +333,7 @@ def train_final_model(
             int(train_rng.integers(0, np.iinfo(np.int64).max)),
             negative_ratio=4,
         )
-        train_loader = make_loader(
-            binary_train, params["batch_size"], True, device
-        )
+        train_loader = make_loader(binary_train, params["batch_size"], True, device)
         model.train()
         total_loss = 0.0
         for users, items, labels in train_loader:
@@ -368,9 +362,7 @@ def train_final_model(
                 "dropout": params["dropout"],
             },
             "training_params": {
-                key: value
-                for key, value in params.items()
-                if key != "mlp_dims"
+                key: value for key, value in params.items() if key != "mlp_dims"
             },
             "epochs": best_epoch,
         },
@@ -454,9 +446,7 @@ def main():
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--negative-seed", type=int, default=42)
     parser.add_argument("--positive-threshold", type=float)
-    parser.add_argument(
-        "--device", choices=("auto", "cpu", "cuda"), default="auto"
-    )
+    parser.add_argument("--device", choices=("auto", "cpu", "cuda"), default="auto")
     parser.add_argument(
         "--output-dir",
         type=Path,
@@ -591,9 +581,7 @@ def main():
         pd.concat([train_df, validation_df], ignore_index=True),
         device,
     )
-    rating_metrics = evaluate_calibrated_ratings(
-        model, test_df, calibration, device
-    )
+    rating_metrics = evaluate_calibrated_ratings(model, test_df, calibration, device)
     ranking_metrics = evaluate_ranking(
         model, ranking_test, test_negatives, seen_index, device
     )
