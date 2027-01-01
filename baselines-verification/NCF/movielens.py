@@ -40,7 +40,7 @@ def sample_parameters(rng):
     return {
         "lr": float(rng.choice([1e-2, 5e-2])),
         "batch_size": int(rng.choice([1024, 2048])),
-        "weight_decay": float(rng.choice([0.0, 1e-6, 1e-5])),
+        "weight_decay": float(rng.choice([0.0, 1e-6, 5e-5])),
         "dropout": 0.0,
         "gmf_dim": gmf_dim,
         "mlp_dims": (2 * gmf_dim, gmf_dim, gmf_dim // 2),
