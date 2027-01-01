@@ -24,7 +24,8 @@ from baseline_utils import (
 )
 from itemknn import ItemKNN
 from models.ncf import GMFModel, MLPModel, NCFModel
-from movielens import sample_ncf_training_frame, sample_parameters
+import movielens
+from movielens import pretrain_branches, sample_ncf_training_frame, sample_parameters
 
 
 class ConstantScorer(torch.nn.Module):
@@ -221,6 +222,70 @@ def test_neumf_loads_weighted_gmf_and_mlp_pretraining():
         model.final.weight, torch.tensor([[1.0, 1.0, 3.0, 3.0]])
     )
     torch.testing.assert_close(model.final.bias, torch.tensor([6.0]))
+
+
+def test_pretraining_early_stops_each_branch_and_restores_best_epochs(monkeypatch):
+    evaluations = {"GMF": 0, "MLP": 0}
+    best_states = {}
+
+    def fake_evaluate_ranking(model, *args):
+        branch = "GMF" if isinstance(model, GMFModel) else "MLP"
+        evaluations[branch] += 1
+        if evaluations[branch] == 1:
+            best_states[branch] = {
+                key: value.detach().clone()
+                for key, value in model.state_dict().items()
+            }
+        return {"ndcg@10": 0.5, "hr@10": 0.5}
+
+    monkeypatch.setattr(movielens, "evaluate_ranking", fake_evaluate_ranking)
+    positives = pd.DataFrame(
+        {"user_idx": [0], "item_idx": [0], "rating": [1.0]}
+    )
+    params = {
+        "gmf_dim": 2,
+        "mlp_dims": (4, 2),
+        "dropout": 0.0,
+        "weight_decay": 0.0,
+        "batch_size": 5,
+    }
+
+    gmf, mlp, best_epochs = pretrain_branches(
+        positives,
+        [{0}],
+        10,
+        params,
+        1,
+        torch.device("cpu"),
+        seed=3,
+        epochs=5,
+        validation_positives=pd.DataFrame(
+            {"user_idx": [0], "item_idx": [1]}
+        ),
+        validation_negatives={0: [2]},
+        seen_index=object(),
+        patience=2,
+    )
+
+    assert isinstance(gmf, GMFModel)
+    assert isinstance(mlp, MLPModel)
+    assert best_epochs == {"GMF": 1, "MLP": 1}
+    assert evaluations == {"GMF": 3, "MLP": 3}
+    for model, branch in ((gmf, "GMF"), (mlp, "MLP")):
+        for key, value in model.state_dict().items():
+            torch.testing.assert_close(value, best_states[branch][key])
+
+    _, _, final_epochs = pretrain_branches(
+        positives,
+        [{0}],
+        10,
+        params,
+        1,
+        torch.device("cpu"),
+        seed=3,
+        epochs=(1, 3),
+    )
+    assert final_epochs == {"GMF": 1, "MLP": 3}
 
 
 def test_itemknn_ranking_scores_use_positive_binary_interactions():

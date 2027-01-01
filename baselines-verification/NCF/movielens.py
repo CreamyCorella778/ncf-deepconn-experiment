@@ -76,7 +76,36 @@ def pretrain_branches(
     device,
     seed,
     epochs,
+    validation_positives=None,
+    validation_negatives=None,
+    seen_index=None,
+    patience=2,
 ):
+    validation_inputs = (
+        validation_positives,
+        validation_negatives,
+        seen_index,
+    )
+    if any(value is not None for value in validation_inputs) and not all(
+        value is not None for value in validation_inputs
+    ):
+        raise ValueError(
+            "Validation positives, negatives, and seen index must be provided together."
+        )
+    early_stopping = validation_positives is not None
+    if early_stopping and patience < 1:
+        raise ValueError("Pretraining patience must be positive.")
+    if isinstance(epochs, tuple):
+        if early_stopping or len(epochs) != 2:
+            raise ValueError(
+                "Per-branch epoch counts are only supported without validation."
+            )
+        epoch_limits = {"GMF": epochs[0], "MLP": epochs[1]}
+    else:
+        epoch_limits = {"GMF": epochs, "MLP": epochs}
+    if any(epoch_count < 1 for epoch_count in epoch_limits.values()):
+        raise ValueError("Pretraining epochs must be positive.")
+
     set_seed(seed)
     gmf_model = GMFModel(num_users, num_items, params["gmf_dim"]).to(device)
     mlp_model = MLPModel(
@@ -97,9 +126,26 @@ def pretrain_branches(
     )
     criterion = torch.nn.BCEWithLogitsLoss()
     train_rng = np.random.default_rng(seed)
+    models = {"GMF": gmf_model, "MLP": mlp_model}
+    optimizers = {"GMF": gmf_optimizer, "MLP": mlp_optimizer}
+    best_epochs = {name: 0 for name in models}
+    best_ndcg = {name: -1.0 for name in models}
+    stale_epochs = {name: 0 for name in models}
+    best_states = {}
+    stopped = {name: False for name in models}
 
-    print(f"[Pre-training] GMF and MLP separately for {epochs} epochs with Adam.")
-    for epoch in range(1, epochs + 1):
+    if early_stopping:
+        print(
+            "[Pre-training] GMF and MLP separately with Adam; "
+            f"max epochs={max(epoch_limits.values())}, patience={patience}."
+        )
+    else:
+        print(
+            "[Pre-training] GMF and MLP separately with Adam; "
+            f"fixed epochs GMF={epoch_limits['GMF']}, "
+            f"MLP={epoch_limits['MLP']}."
+        )
+    for epoch in range(1, max(epoch_limits.values()) + 1):
         binary_train = sample_ncf_training_frame(
             train_positives,
             seen_items_by_user,
@@ -108,21 +154,61 @@ def pretrain_branches(
             negative_ratio=4,
         )
         train_loader = make_loader(binary_train, params["batch_size"], True, device)
-        for model, optimizer in (
-            (gmf_model, gmf_optimizer),
-            (mlp_model, mlp_optimizer),
-        ):
+        for name, model in models.items():
+            if stopped[name] or epoch > epoch_limits[name]:
+                continue
             model.train()
             for users, items, labels in train_loader:
                 users = users.to(device)
                 items = items.to(device)
                 labels = labels.to(device).float()
                 loss = criterion(model(users, items), labels)
-                optimizer.zero_grad()
+                optimizers[name].zero_grad()
                 loss.backward()
-                optimizer.step()
+                optimizers[name].step()
 
-    return gmf_model, mlp_model
+            if not early_stopping:
+                best_epochs[name] = epoch
+                continue
+
+            metrics = evaluate_ranking(
+                model,
+                validation_positives,
+                validation_negatives,
+                seen_index,
+                device,
+            )
+            ndcg = metrics["ndcg@10"]
+            if ndcg > best_ndcg[name]:
+                best_ndcg[name] = ndcg
+                best_epochs[name] = epoch
+                stale_epochs[name] = 0
+                best_states[name] = {
+                    key: value.detach().cpu().clone()
+                    for key, value in model.state_dict().items()
+                }
+            else:
+                stale_epochs[name] += 1
+                if stale_epochs[name] >= patience:
+                    stopped[name] = True
+                    print(
+                        f"[Pre-training EarlyStop] {name} stopped at epoch "
+                        f"{epoch}; best val NDCG@10={best_ndcg[name]:.4f} "
+                        f"at epoch {best_epochs[name]}."
+                    )
+
+        if early_stopping and all(stopped.values()):
+            break
+
+    if early_stopping:
+        for name, model in models.items():
+            model.load_state_dict(best_states[name])
+            print(
+                f"[Pre-training] {name} selected epoch={best_epochs[name]}, "
+                f"val NDCG@10={best_ndcg[name]:.4f}"
+            )
+
+    return gmf_model, mlp_model, best_epochs
 
 
 def build_seen_items_by_user(ratings, num_users):
@@ -192,7 +278,7 @@ def tune_parameters(
     with tempfile.TemporaryDirectory(prefix="movielens-ncf-") as temp_dir:
         for trial in range(1, trials + 1):
             params = sample_parameters(rng)
-            gmf_model, mlp_model = pretrain_branches(
+            gmf_model, mlp_model, pretrain_best_epochs = pretrain_branches(
                 train_positives,
                 seen_items_by_user,
                 num_items,
@@ -201,6 +287,10 @@ def tune_parameters(
                 device,
                 seed + trial,
                 pretrain_epochs,
+                validation_positives,
+                validation_negatives,
+                seen_index,
+                patience,
             )
             model = build_model(params, num_users, num_items, device)
             model.load_pretrained(gmf_model, mlp_model, alpha=0.5)
@@ -273,6 +363,8 @@ def tune_parameters(
                 "trial": trial,
                 "params": params,
                 "best_epoch": best_epoch,
+                "gmf_pretrain_best_epoch": pretrain_best_epochs["GMF"],
+                "mlp_pretrain_best_epoch": pretrain_best_epochs["MLP"],
                 "val_hr@10": best_hr,
                 "val_ndcg@10": best_ndcg,
             }
@@ -300,7 +392,11 @@ def train_final_model(
     final_positives = pd.concat(
         [train_positives, validation_positives], ignore_index=True
     )
-    gmf_model, mlp_model = pretrain_branches(
+    print(
+        "[Final pre-training] Fixed epochs from tuning: "
+        f"GMF={pretrain_epochs[0]}, MLP={pretrain_epochs[1]}."
+    )
+    gmf_model, mlp_model, final_pretrain_epochs = pretrain_branches(
         final_positives,
         seen_items_by_user,
         num_items,
@@ -365,6 +461,7 @@ def train_final_model(
                 key: value for key, value in params.items() if key != "mlp_dims"
             },
             "epochs": best_epoch,
+            "pretrain_epochs": final_pretrain_epochs,
         },
         checkpoint_path,
     )
@@ -574,7 +671,10 @@ def main():
         device,
         args.seed,
         checkpoint_path,
-        args.pretrain_epochs,
+        (
+            best_result["gmf_pretrain_best_epoch"],
+            best_result["mlp_pretrain_best_epoch"],
+        ),
     )
     calibration = fit_score_calibration(
         model,
@@ -597,6 +697,8 @@ def main():
                 **result["params"],
                 "mlp_dims": list(result["params"]["mlp_dims"]),
                 "best_epoch": result["best_epoch"],
+                "gmf_pretrain_best_epoch": result["gmf_pretrain_best_epoch"],
+                "mlp_pretrain_best_epoch": result["mlp_pretrain_best_epoch"],
                 "val_hr@10": result["val_hr@10"],
                 "val_ndcg@10": result["val_ndcg@10"],
             }
@@ -621,7 +723,11 @@ def main():
                     "mlp_dims": list(best_params["mlp_dims"]),
                 },
                 "best_epoch": best_result["best_epoch"],
-                "pretrain_epochs": args.pretrain_epochs,
+                "pretrain_max_epochs": args.pretrain_epochs,
+                "pretrain_best_epochs": {
+                    "gmf": best_result["gmf_pretrain_best_epoch"],
+                    "mlp": best_result["mlp_pretrain_best_epoch"],
+                },
                 "pretrain_alpha": 0.5,
                 "best_validation_hr@10": best_result["val_hr@10"],
                 "best_validation_ndcg@10": best_result["val_ndcg@10"],

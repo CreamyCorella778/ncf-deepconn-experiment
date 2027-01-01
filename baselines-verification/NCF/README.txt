@@ -54,15 +54,17 @@ Training protocol
 
 NCF training uses binary labels: ratings >= the configured positive threshold
 are positive and sampled unseen items are negative, at a 1:4 positive-negative
-ratio. Four fresh negatives per positive are sampled again each epoch. GMF and
-MLP are pretrained separately with Adam for 10 epochs by default
-(`--pretrain-epochs`, also available in the comparison command), then their
-weights initialize NeuMF with alpha=0.5.
-NeuMF is fine-tuned with vanilla SGD. NCF uses BCEWithLogitsLoss and
-tuning/early stopping are based on validation NDCG@10. Its search tests SGD
-learning rates 0.01/0.05, batch sizes 128/256/512, dropout 0.0, and low/zero
-weight decay; GMF and MLP dimensions are matched at predictive-factor sizes
-32/64.
+ratio. Four fresh negatives per positive are sampled again each epoch. During
+tuning, GMF and MLP are pretrained separately with Adam for up to 10 epochs by
+default (`--pretrain-epochs`); each branch uses validation NDCG@10 for early
+stopping with the configured `--patience`. Each branch's best checkpoint and
+epoch count are kept independently. Their weights initialize NeuMF with
+alpha=0.5, which is fine-tuned with vanilla SGD. Final pretraining uses those
+selected epoch counts on train + validation without reusing validation for
+early stopping. NCF uses BCEWithLogitsLoss and NeuMF tuning/early stopping are
+also based on validation NDCG@10. Its search tests SGD learning rates 0.01/0.05,
+batch sizes 1024/2048, dropout 0.0, and low/zero weight decay; GMF and MLP
+dimensions are matched at predictive-factor sizes 32/64.
 Test MAE/RMSE are reported using a linear calibration of NCF logits fitted on
 train + validation explicit ratings.
 
